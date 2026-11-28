@@ -71,7 +71,7 @@ rozdzial.wav,1,pl,True,Otworzyłam drzwi.,192000,312000
 
 Jeżeli przedziały są już zapisane jako osobne klipy, użyj `wav_path,text,speaker_id,lang,phonemized,left_context,right_context`. Kolumna `previous_audio` wskazuje poprzedni fragment tego samego nagrania. Dla starszych manifestów z `przygotuj_kontekst.py` trener odtwarza to powiązanie z nazw plików. W tym wariancie można użyć `--latents` z latentami tych klipów. Puste pola oznaczają brak danego sąsiada. Dla niezależnych klipów VoxCPM2 zostaw oba pola puste. Przykłady przejść przygotuj z ciągłych nagrań wielozdaniowych.
 
-Eksportuj model z tą samą konfiguracją co trening. Po wczytaniu wyeksportowanego modelu `MikolAI.synteza(tekst)` przy włączonej historii generuje fragmenty po kolei, przekazując 32 końcowe ramki latentów (2,048 s dla tego kodeka) do generacji kolejnego fragmentu. Domyślnie zachowuje wygenerowane pauzy. Do odsłuchu bez eksportu użyj `syntezuj.py --akapit --tekst "Było już późno." --tekst "Ktoś zapukał."` razem ze zwykłymi opcjami `--config` i `--ckpt`. Wynik `akapit.wav` znajdziesz obok próbek dla danego ustawienia.
+Eksportuj model z tą samą konfiguracją co trening. Po wczytaniu wyeksportowanego modelu `MikolAI.synteza(tekst)` przy włączonej historii generuje fragmenty po kolei, przekazując 32 końcowe ramki latentów (2,048 s dla tego kodeka) do generacji kolejnego fragmentu. Z historią audio enkoder tekstu dostaje wyłącznie bieżący fragment. Domyślnie synteza zachowuje wygenerowane pauzy. Do odsłuchu bez eksportu użyj `syntezuj.py --akapit --cfg 1 --tekst "Było już późno." --tekst "Ktoś zapukał."` razem ze zwykłymi opcjami `--config` i `--ckpt`. Wynik `akapit.wav` znajdziesz obok próbek dla danego ustawienia.
 
 #### Przebieg od EMA 370k do 500k na siedmiu GPU
 

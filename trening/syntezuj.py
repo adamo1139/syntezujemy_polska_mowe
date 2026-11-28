@@ -150,7 +150,7 @@ def main() -> None:
                         ids = wrap_lang_tags(ids, "pl")
                     ids = torch.tensor(ids, dtype=torch.long, device=dev).unsqueeze(0)
                     context = None
-                    if args.akapit:
+                    if args.akapit and not continuation:
                         from training.t2l.models.text_encoder import pack_context
                         limit = te.context_chars
                         left = text_to_indices_multilang(normalize_text(teksty[i - 1]))[-limit:] if i else []

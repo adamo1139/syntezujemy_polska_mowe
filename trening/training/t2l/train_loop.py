@@ -1205,7 +1205,6 @@ def train(
                                 prompt_files.append(path)
 
                         if history_frames:
-                            from training.t2l.models.text_encoder import pack_context
                             akapit = ("Gdy wyszliśmy z domu, ulica była jeszcze cicha.",
                                       "Dopiero za rogiem usłyszeliśmy kroki. Kto mógł tam być?",
                                       "Przystanęliśmy na chwilę i wtedy zza bramy wybiegł nasz pies.")
@@ -1215,13 +1214,10 @@ def train(
                                 torch.default_generator.manual_seed(400000)
                                 if device.type == "cuda":
                                     torch.cuda.manual_seed(400000)
-                                for i, ids in enumerate(tokens):
+                                for ids in tokens:
                                     target = torch.tensor(wrap_lang_tags(ids, "pl") if lang_tags else ids, device=device)
-                                    left = tokens[i - 1][-context_chars:] if i else []
-                                    right = tokens[i + 1][:context_chars] if i + 1 < len(tokens) else []
-                                    ctx = pack_context([(target.new_tensor(left), target, target.new_tensor(right))])
                                     wav, historia = generuj(target[None], torch.ones(1, 1, len(target), device=device),
-                                                           context=ctx, history=historia, return_history=True)
+                                                           cfg_scale=1.0, history=historia, return_history=True)
                                     kawalki.append(wav.reshape(-1).cpu())
                             path = os.path.join(log_dir, f"step_{global_step}_kontynuacja.wav")
                             sf.write(path, torch.cat(kawalki).numpy(), ae_sample_rate)
