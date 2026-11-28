@@ -150,6 +150,7 @@ def train(
     compile_vf: bool = False,
     profile_kernels: int = 0,
     val_data=None,   # ścieżka CSV albo lista; pierwsza = „val”, kolejne = „val_<nazwa>” (bluetts_val_<nazwa>.csv)
+    audio_history_only=False,
 ):
     if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
         dist.init_process_group("nccl" if torch.cuda.is_available() else "gloo")   # gloo: próby na CPU
@@ -367,6 +368,12 @@ def train(
     history_frames = text_encoder.history_frames
     context_chars = text_encoder.context_chars
     checkpoint = torch.load(latest_ckpt, map_location=device) if latest_ckpt else {}
+    audio_history_only = audio_history_only or checkpoint.get("audio_history_only", False)
+    if audio_history_only:
+        if not history_frames:
+            raise ValueError("--audio_history_only requires ttl.text_encoder.history_frames > 0")
+        if rank == 0:
+            print("Conditioning: target text + previous audio only")
     freeze_reference = bool(context_chars and latest_ckpt and checkpoint.get("freeze_reference", True))
     if freeze_reference:
         reference_encoder.requires_grad_(False)
@@ -500,11 +507,11 @@ def train(
         affricate_ligatures=affricate_ligatures,
         lang_tags=lang_tags,
         latents_dir=latents_dir,
-        context_chars=context_chars, history_frames=history_frames, latent_hop=hop_length * chunk_compress_factor,
+        context_chars=context_chars, history_frames=history_frames, audio_history_only=audio_history_only, latent_hop=hop_length * chunk_compress_factor,
     )
     if history_frames and not dataset.df.previous_audio.notna().any():
         raise ValueError("No consecutive audio targets in training manifest")
-    if context_chars and not any(
+    if context_chars and not audio_history_only and not any(
         dataset.df[c].fillna("").astype(str).str.strip().ne("").any()
         for c in ("left_context", "right_context") if c in dataset.df
     ):
@@ -533,7 +540,7 @@ def train(
             _w = Walidacja(
                 _sciezka, dict(sample_rate=ae_sample_rate, max_wav_len=int(ae_sample_rate * max_wav_sec),
                                max_text_len=max_text_len, affricate_ligatures=affricate_ligatures, lang_tags=lang_tags,
-                               latents_dir=latents_dir, context_chars=context_chars, history_frames=history_frames,
+                               latents_dir=latents_dir, context_chars=context_chars, history_frames=history_frames, audio_history_only=audio_history_only,
                                latent_hop=hop_length * chunk_compress_factor),
                 rank, dist.get_world_size() if dist.is_initialized() else 1, device,
                 batch_seconds=2 * (batch_seconds or 160.0), max_batch=max_batch, prefiks=_prefiks)
@@ -600,7 +607,7 @@ def train(
     try:
         val_batch = next(iter(dataloader))
         val_history = prepare_history(val_batch)
-        val_context = tuple(x[:1].to(device) for x in val_batch[9]) if len(val_batch) >= 10 else None
+        val_context = tuple(x[:1].to(device) for x in val_batch[9]) if len(val_batch) >= 10 and val_batch[9] is not None else None
         val_batch = val_batch[:9]
         # Handle unpacking dynamically for validation too
         if len(val_batch) == 9:
@@ -677,7 +684,7 @@ def train(
         rank, log_every, peak_tflops, count_params(unwrap_ddp(vf_estimator)), count_params(unwrap_ddp(text_encoder)),
         count_params(unwrap_ddp(reference_encoder)), wandb_project=wandb_project, wandb_name=wandb_name,
         checkpoint_dir=checkpoint_dir, world_size=dist.get_world_size() if dist.is_initialized() else 1, device=device,
-        config={"tts": full_config, "avg_every": avg_every, "batch_seconds": batch_seconds, "Ke": Ke, "lr": lr,
+        config={"tts": full_config, "audio_history_only": audio_history_only, "avg_every": avg_every, "batch_seconds": batch_seconds, "Ke": Ke, "lr": lr,
                 "world_size": dist.get_world_size() if dist.is_initialized() else 1, "latents_dir": latents_dir,
                 "peak_tflops": peak_tflops},
     )
@@ -732,7 +739,7 @@ def train(
             if global_step >= max_steps: break
 
             history = prepare_history(batch)
-            context = tuple(x.to(device) for x in batch[9]) if len(batch) >= 10 else None
+            context = tuple(x.to(device) for x in batch[9]) if len(batch) >= 10 and batch[9] is not None else None
             batch = batch[:9]
             if len(batch) == 9:
                 (
@@ -1077,6 +1084,7 @@ def train(
                     "optimizer": optimizer.state_dict(),
                     "scheduler": scheduler.state_dict(),
                     "global_step": global_step,
+                    **({"audio_history_only": True} if audio_history_only else {}),
                     **({"freeze_reference": freeze_reference} if context_chars else {}),
                 }
                 if ema is not None:
@@ -1103,6 +1111,7 @@ def train(
                     "optimizer": optimizer.state_dict(),
                     "scheduler": scheduler.state_dict(),
                     "global_step": global_step,
+                    **({"audio_history_only": True} if audio_history_only else {}),
                     **({"freeze_reference": freeze_reference} if context_chars else {}),
                 }
                 if ema is not None:

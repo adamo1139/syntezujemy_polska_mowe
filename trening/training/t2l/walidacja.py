@@ -72,7 +72,7 @@ class Walidacja:
                         z_1, valid_z_len, z_ref_full, valid_z_len_ref, is_self, self.device)
                     with amp_ctx():
                         styl = re_(z_ref, mask=ref_mask)
-                        context = tuple(x.to(self.device) for x in partia[9]) if len(partia) >= 10 else None
+                        context = tuple(x.to(self.device) for x in partia[9]) if len(partia) >= 10 and partia[9] is not None else None
                         h = te(text_ids, styl, text_mask=text_masks, context=context, history=history)
                     K = len(PUNKTY_T)
                     t = torch.tensor(PUNKTY_T, device=self.device).repeat(B)

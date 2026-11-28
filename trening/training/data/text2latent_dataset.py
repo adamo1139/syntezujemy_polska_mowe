@@ -50,6 +50,7 @@ class Text2LatentDataset(Dataset):
         context_chars: int = 0,
         history_frames: int = 0,
         latent_hop: int = 3072,
+        audio_history_only: bool = False,
     ):
         self.sample_rate = sample_rate
         self.hop_length = hop_length
@@ -59,6 +60,7 @@ class Text2LatentDataset(Dataset):
         self.lang_tags = lang_tags
         # The voice reference is independent of the acoustic continuation input.
         self.load_ref = load_ref and not context_chars
+        self.audio_history_only = audio_history_only
         self.history_frames = history_frames
         self.latent_hop = latent_hop
         self.context_chars = context_chars
@@ -458,6 +460,8 @@ class Text2LatentDataset(Dataset):
         text_ids = torch.tensor(ids, dtype=torch.long)
         
         item = wav, text_ids, speaker_id, ref_wav, is_self_ref, ref_speaker_id
+        if self.audio_history_only:
+            return (*item, None, self._history(row, wav))
         if self.context_chars:
             def neighbor(column):
                 value = row.get(column)
@@ -494,7 +498,8 @@ def collate_text2latent(batch):
         batch = [item[:-1] for item in batch]
     if len(batch[0]) == 7:
         from training.t2l.models.text_encoder import pack_context
-        context = (pack_context([item[-1] for item in batch]),)
+        window = pack_context([item[-1] for item in batch]) if batch[0][-1] is not None else None
+        context = (window,)
         batch = [item[:-1] for item in batch]
     wavs, texts, spk_ids, ref_wavs, is_self, ref_spk_ids = zip(*batch)
 
