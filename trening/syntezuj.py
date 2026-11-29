@@ -62,6 +62,7 @@ def wczytaj_t2l(sciezka, te, re_, vf, uncond):
     for nazwa in ("u_text", "u_ref", "u_key"):
         if ckpt.get(nazwa) is not None and getattr(uncond, nazwa, None) is not None:
             getattr(uncond, nazwa).data.copy_(ckpt[nazwa])
+    te.text_audio_history = ckpt.get("text_audio_history", False)
     for m in (te, re_, vf, uncond):
         m.eval()
     return int(ckpt.get("global_step", -1)), "ema_decay" in ckpt
@@ -148,11 +149,11 @@ def main() -> None:
                         ids = wrap_lang_tags(ids, "pl")
                     ids = torch.tensor(ids, dtype=torch.long, device=dev).unsqueeze(0)
                     context = None
-                    if args.akapit and not continuation:
+                    if args.akapit and (not continuation or (te.text_audio_history and i > 0)):
                         from training.t2l.models.text_encoder import pack_context
                         limit = te.context_chars
                         left = text_to_indices_multilang(normalize_text(teksty[i - 1]))[-limit:] if i else []
-                        right = text_to_indices_multilang(normalize_text(teksty[i + 1]))[:limit] if i + 1 < len(teksty) else []
+                        right = text_to_indices_multilang(normalize_text(teksty[i + 1]))[:limit] if not continuation and i + 1 < len(teksty) else []
                         context = pack_context([(ids.new_tensor(left), ids[0], ids.new_tensor(right))])
                     torch.manual_seed(args.ziarno + i)
                     with torch.no_grad(), contextlib.redirect_stdout(io.StringIO()):

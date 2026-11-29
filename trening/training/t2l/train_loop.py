@@ -25,6 +25,7 @@ from training.t2l.data_module import Text2LatentDataset, collate_text2latent
 from training.data.audio_utils import codec_pcm16_mono
 from training.data.text_vocab import normalize_text, text_to_indices_multilang, wrap_lang_tags
 from training.utils import check_stats_provenance, compress_latents
+from training.t2l.models.text_encoder import pack_context
 from training.t2l.builders import build_models
 from training.t2l.metryki import Metryki, params as count_params
 from training.t2l.ema import ModelEMA, ema_checkpoint
@@ -151,6 +152,7 @@ def train(
     profile_kernels: int = 0,
     val_data=None,   # ścieżka CSV albo lista; pierwsza = „val”, kolejne = „val_<nazwa>” (bluetts_val_<nazwa>.csv)
     audio_history_only=False,
+    text_audio_history=False,
 ):
     if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
         dist.init_process_group("nccl" if torch.cuda.is_available() else "gloo")   # gloo: próby na CPU
@@ -354,12 +356,15 @@ def train(
     history_frames = text_encoder.history_frames
     context_chars = text_encoder.context_chars
     checkpoint = torch.load(latest_ckpt, map_location=device) if latest_ckpt else {}
-    audio_history_only = audio_history_only or checkpoint.get("audio_history_only", False)
-    if audio_history_only:
+    if not (audio_history_only or text_audio_history):
+        audio_history_only = checkpoint.get("audio_history_only", False)
+        text_audio_history = checkpoint.get("text_audio_history", False)
+    if audio_history_only or text_audio_history:
         if not history_frames:
-            raise ValueError("--audio_history_only requires ttl.text_encoder.history_frames > 0")
+            raise ValueError("Audio history requires ttl.text_encoder.history_frames > 0")
         if rank == 0:
-            print("Conditioning: target text + previous audio only")
+            print("Conditioning: target text + previous text and audio" if text_audio_history
+                  else "Conditioning: target text + previous audio only")
     freeze_reference = bool(context_chars and latest_ckpt and checkpoint.get("freeze_reference", True))
     if freeze_reference:
         reference_encoder.requires_grad_(False)
@@ -493,10 +498,15 @@ def train(
         affricate_ligatures=affricate_ligatures,
         lang_tags=lang_tags,
         latents_dir=latents_dir,
-        context_chars=context_chars, history_frames=history_frames, audio_history_only=audio_history_only, latent_hop=hop_length * chunk_compress_factor,
+        context_chars=context_chars, history_frames=history_frames, audio_history_only=audio_history_only,
+        text_audio_history=text_audio_history, latent_hop=hop_length * chunk_compress_factor,
     )
     if history_frames and not dataset.df.previous_audio.notna().any():
         raise ValueError("No consecutive audio targets in training manifest")
+    if text_audio_history and ("left_context" not in dataset.df or not (
+        dataset.df.previous_audio.notna() & dataset.df.left_context.fillna("").str.strip().ne("")
+    ).any()):
+        raise ValueError("--text_audio_history requires previous audio paired with nonempty left_context")
     if context_chars and not audio_history_only and not any(
         dataset.df[c].fillna("").astype(str).str.strip().ne("").any()
         for c in ("left_context", "right_context") if c in dataset.df
@@ -527,7 +537,7 @@ def train(
                 _sciezka, dict(sample_rate=ae_sample_rate, max_wav_len=int(ae_sample_rate * max_wav_sec),
                                max_text_len=max_text_len, affricate_ligatures=affricate_ligatures, lang_tags=lang_tags,
                                latents_dir=latents_dir, context_chars=context_chars, history_frames=history_frames, audio_history_only=audio_history_only,
-                               latent_hop=hop_length * chunk_compress_factor),
+                               text_audio_history=text_audio_history, latent_hop=hop_length * chunk_compress_factor),
                 rank, dist.get_world_size() if dist.is_initialized() else 1, device,
                 batch_seconds=2 * (batch_seconds or 160.0), max_batch=max_batch, prefiks=_prefiks)
             walidacje.append((_prefiks, _w))
@@ -670,7 +680,7 @@ def train(
         rank, log_every, peak_tflops, count_params(unwrap_ddp(vf_estimator)), count_params(unwrap_ddp(text_encoder)),
         count_params(unwrap_ddp(reference_encoder)), wandb_project=wandb_project, wandb_name=wandb_name,
         checkpoint_dir=checkpoint_dir, world_size=dist.get_world_size() if dist.is_initialized() else 1, device=device,
-        config={"tts": full_config, "audio_history_only": audio_history_only, "avg_every": avg_every, "batch_seconds": batch_seconds, "Ke": Ke, "lr": lr,
+        config={"tts": full_config, "audio_history_only": audio_history_only, "text_audio_history": text_audio_history, "avg_every": avg_every, "batch_seconds": batch_seconds, "Ke": Ke, "lr": lr,
                 "world_size": dist.get_world_size() if dist.is_initialized() else 1, "latents_dir": latents_dir,
                 "peak_tflops": peak_tflops},
     )
@@ -1070,6 +1080,7 @@ def train(
                     "optimizer": optimizer.state_dict(),
                     "scheduler": scheduler.state_dict(),
                     "global_step": global_step,
+                    **({"text_audio_history": True} if text_audio_history else {}),
                     **({"audio_history_only": True} if audio_history_only else {}),
                     **({"freeze_reference": freeze_reference} if context_chars else {}),
                 }
@@ -1097,6 +1108,7 @@ def train(
                     "optimizer": optimizer.state_dict(),
                     "scheduler": scheduler.state_dict(),
                     "global_step": global_step,
+                    **({"text_audio_history": True} if text_audio_history else {}),
                     **({"audio_history_only": True} if audio_history_only else {}),
                     **({"freeze_reference": freeze_reference} if context_chars else {}),
                 }
@@ -1204,19 +1216,27 @@ def train(
                                       "Dopiero za rogiem usłyszeliśmy kroki. Kto mógł tam być?",
                                       "Przystanęliśmy na chwilę i wtedy zza bramy wybiegł nasz pies.")
                             tokens = [text_to_indices_multilang(normalize_text(t), base_lang="pl") for t in akapit]
-                            kawalki, historia = [], None
-                            with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
-                                torch.default_generator.manual_seed(400000)
-                                if device.type == "cuda":
-                                    torch.cuda.manual_seed(400000)
-                                for ids in tokens:
-                                    target = torch.tensor(wrap_lang_tags(ids, "pl") if lang_tags else ids, device=device)
-                                    wav, historia = generuj(target[None], torch.ones(1, 1, len(target), device=device),
-                                                           cfg_scale=1.0, history=historia, return_history=True)
-                                    kawalki.append(wav.reshape(-1).cpu())
-                            path = os.path.join(log_dir, f"step_{global_step}_kontynuacja.wav")
-                            sf.write(path, torch.cat(kawalki).numpy(), ae_sample_rate)
-                            prompt_files.append(path)
+                            variants = [("kontynuacja", False)]
+                            if text_audio_history:
+                                variants.append(("kontynuacja_tekst_audio", True))
+                            for label, with_text in variants:
+                                kawalki, historia = [], None
+                                with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+                                    torch.default_generator.manual_seed(400000)
+                                    if device.type == "cuda":
+                                        torch.cuda.manual_seed(400000)
+                                    for i, ids in enumerate(tokens):
+                                        target = torch.tensor(wrap_lang_tags(ids, "pl") if lang_tags else ids, device=device)
+                                        ctx = None
+                                        if with_text and i:
+                                            left = target.new_tensor(tokens[i - 1][-context_chars:])
+                                            ctx = pack_context([(left, target, target[:0])])
+                                        wav, historia = generuj(target[None], torch.ones(1, 1, len(target), device=device),
+                                                               cfg_scale=1.0, context=ctx, history=historia, return_history=True)
+                                        kawalki.append(wav.reshape(-1).cpu())
+                                path = os.path.join(log_dir, f"step_{global_step}_{label}.wav")
+                                sf.write(path, torch.cat(kawalki).numpy(), ae_sample_rate)
+                                prompt_files.append(path)
 
                     # VC Check: val_batch[0] content → reference.wav speaker
                     # Saves source audio + converted output so content preservation can be verified.

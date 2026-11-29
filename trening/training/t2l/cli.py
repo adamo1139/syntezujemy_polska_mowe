@@ -7,7 +7,10 @@ from training.t2l.trainer import set_seed, train
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--audio_history_only", action="store_true",
+    history = parser.add_mutually_exclusive_group()
+    history.add_argument("--text_audio_history", action="store_true",
+                         help="Condition on target text plus the preceding fragment's text and audio")
+    history.add_argument("--audio_history_only", action="store_true",
                         help="Condition on target text and previous audio only (requires history_frames > 0)")
     parser.add_argument("--finetune", action="store_true",
                         help="Finetune mode: lr=5e-4, SPFM starts after warm-up")
@@ -70,6 +73,7 @@ def main():
     train(
         finetune=args.finetune,
         audio_history_only=args.audio_history_only,
+        text_audio_history=args.text_audio_history,
         config_path=args.config,
         metadata_path=args.data,
         ae_checkpoint=args.ae_checkpoint,

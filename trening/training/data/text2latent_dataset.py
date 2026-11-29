@@ -51,6 +51,7 @@ class Text2LatentDataset(Dataset):
         history_frames: int = 0,
         latent_hop: int = 3072,
         audio_history_only: bool = False,
+        text_audio_history: bool = False,
     ):
         self.sample_rate = sample_rate
         self.hop_length = hop_length
@@ -60,6 +61,7 @@ class Text2LatentDataset(Dataset):
         self.lang_tags = lang_tags
         # The voice reference is independent of the acoustic continuation input.
         self.load_ref = load_ref and not context_chars
+        self.text_audio_history = text_audio_history
         self.audio_history_only = audio_history_only
         self.history_frames = history_frames
         self.latent_hop = latent_hop
@@ -455,7 +457,9 @@ class Text2LatentDataset(Dataset):
                 value = row.get(column)
                 return text_to_indices(normalize_text(value), lang=lang) if pd.notna(value) else []
             left = neighbor("left_context")[-self.context_chars:]
-            right = neighbor("right_context")[:self.context_chars]
+            if self.text_audio_history and pd.isna(row.previous_audio):
+                left = []
+            right = [] if self.text_audio_history else neighbor("right_context")[:self.context_chars]
             item = (*item, (text_ids.new_tensor(left), text_ids, text_ids.new_tensor(right)))
             if self.history_frames:
                 return (*item, self._history(row, wav))
