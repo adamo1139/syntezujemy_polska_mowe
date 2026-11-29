@@ -105,3 +105,5 @@ Przy treningu z historią audio walidacja mierzy też błąd predykcji na pierws
 Próbka `probki/kontynuacja` w W&B i `logs/step_<krok>_kontynuacja.wav` zawiera trzy fragmenty jednego akapitu. Każdy kolejny dostaje latenty wygenerowanego poprzednika. Tekst i ziarno są stałe między checkpointami, a fragmenty są sklejane bez dokładania ciszy.
 
 Etap 500k–700k używa tej samej konfiguracji i manifestów z wyrównanymi fragmentami. Flaga `--audio_history_only` podaje enkoderowi tekst bieżącego celu oraz końcówkę poprzedniego audio zarówno w treningu, jak i w walidacji. Pierwszy fragment nagrania i samodzielne krótkie klipy mają pustą historię. Tryb jest zapisywany w checkpointach i przywracany przy wznowieniu.
+
+Po EMA 605k przelicz latenty ze wszystkich manifestów treningowych i walidacyjnych do nowego katalogu. `policz_latenty.py` ujednolica wejście enkodera do mono na siatce PCM16 i zapisuje w indeksie `codec_input=pcm16_mono_v1`. Dotyczy to też starszych wycinków FLAC PCM24. Możesz użyć istniejących CSV i wycinków z Parakeeta.

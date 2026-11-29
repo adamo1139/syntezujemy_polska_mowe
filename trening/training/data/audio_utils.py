@@ -27,3 +27,15 @@ def ensure_sr(
     if original_dim == 1:
         wav = wav.squeeze(0)
     return wav.to(device)
+
+
+def codec_pcm16_mono(frames: torch.Tensor, sr_in: int, sr_out: int) -> torch.Tensor:
+    """Codec input from [samples, channels]: one PCM16 grid for Opus, split FLAC and WAV."""
+    if frames.dtype == torch.int16:
+        pcm = frames.float()
+    else:
+        pcm = (frames.float() * 32768).round().clamp(-32768, 32767)
+    if frames.size(1) == 1 and sr_in == sr_out:
+        return pcm[:, 0] / 32768
+    mono = ensure_sr(pcm.mean(dim=1) / 32768, sr_in, sr_out)
+    return (mono * 32768).round().clamp(-32768, 32767) / 32768

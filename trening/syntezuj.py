@@ -30,7 +30,7 @@ import time
 import soundfile as sf
 import torch
 
-from training.data.audio_utils import ensure_sr
+from training.data.audio_utils import codec_pcm16_mono, ensure_sr
 from training.data.text_vocab import normalize_text, text_to_indices_multilang, wrap_lang_tags
 from training.t2l.builders import build_models
 from training.t2l.sampling import build_reference_only, sample_audio, set_audio_format
@@ -113,22 +113,20 @@ def main() -> None:
     # rekonstrukcje samym kodekiem (porcje 512 x 6 próbek, jak przy liczeniu latentów)
     for sciezka in args.rekonstruuj:
         x, sr_x = sf.read(sciezka, dtype="float32", always_2d=True)
-        x = torch.from_numpy(x.mean(1)).to(dev)
-        if sr_x != sr:
-            x = ensure_sr(x, sr_x, sr, device=dev).reshape(-1)
+        original = ensure_sr(torch.from_numpy(x.mean(axis=1)), sr_x, sr).numpy()
+        x = codec_pcm16_mono(torch.from_numpy(x), sr_x, sr).to(dev)
         n = x.shape[0]
         with torch.no_grad():
             y = dec(enc(mel(torch.nn.functional.pad(x, (0, (-n) % (hop * ccf))).unsqueeze(0)))).reshape(-1)[:n]
         nazwa = os.path.splitext(os.path.basename(sciezka))[0]
         os.makedirs(os.path.join(args.wyjscie, "kodek"), exist_ok=True)
-        sf.write(os.path.join(args.wyjscie, "kodek", f"{nazwa}_oryginal.wav"), x.cpu().numpy(), sr)
+        sf.write(os.path.join(args.wyjscie, "kodek", f"{nazwa}_oryginal.wav"), original, sr)
         sf.write(os.path.join(args.wyjscie, "kodek", f"{nazwa}_rekonstrukcja.wav"), y.clamp(-1, 1).cpu().numpy(), sr)
         print(f"kodek: {nazwa} ({n / sr:.1f} s)")
 
     # wzorzec głosu -> latenty -> styl (jak w próbkach treningu)
     ref, sr_ref = sf.read(args.ref_wav, dtype="float32", always_2d=True)
-    ref = torch.from_numpy(ref.mean(1)).to(dev)
-    ref = ensure_sr(ref, sr_ref, sr, device=dev).reshape(1, -1) if sr_ref != sr else ref.view(1, -1)
+    ref = codec_pcm16_mono(torch.from_numpy(ref), sr_ref, sr).to(dev)[None]
 
     for sciezka in args.ckpt:
         krok, czy_ema = wczytaj_t2l(sciezka, te, re_, vf, uncond)

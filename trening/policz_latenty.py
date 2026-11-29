@@ -32,7 +32,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from bluecodec import LatentEncoder
-from training.data.audio_utils import ensure_sr
+from training.data.audio_utils import codec_pcm16_mono
 from training.utils import LinearMelSpectrogram, compress_latents, encoder_fingerprint
 
 
@@ -45,10 +45,7 @@ class Klipy(Dataset):
 
     def __getitem__(self, i):
         x, sr = sf.read(self.sciezki[i], dtype="float32", always_2d=True)
-        x = torch.from_numpy(x).mean(dim=1)
-        if sr != self.sr:
-            x = ensure_sr(x, sr, self.sr, device="cpu").reshape(-1)
-        return i, x
+        return i, codec_pcm16_mono(torch.from_numpy(x), sr, self.sr)
 
 
 def zloz(partia, porcja):
@@ -99,12 +96,10 @@ def partie_gpu(moje, sciezki, sr, porcja, device, rozmiar):
         for i in p:
             pcm = next(strumien) if sciezki[i].lower().endswith((".ogg", ".opus")) else None
             if pcm is not None:
-                x = torch.from_dlpack(pcm).to(torch.float32).mean(dim=1) / 32768.0
+                x = codec_pcm16_mono(torch.from_dlpack(pcm), 48000, sr)
                 # pcm to widok na bufor dekodera, który kolejna grupa nadpisze: kopia musi się skończyć, zanim
                 # generator ruszy dalej (inaczej latenty z cudzego audio)
                 torch.cuda.current_stream(device).synchronize()
-                if sr != 48000:
-                    x = ensure_sr(x, 48000, sr, device=device).reshape(-1)
             else:
                 try:
                     _, x = Klipy(sciezki, sr)[i]
@@ -233,7 +228,7 @@ def main() -> None:
         torch.multiprocessing.spawn(licz, args=(zadanie,), nprocs=len(urzadzenia), join=True)
     os.replace(plik + ".tmp", plik)
 
-    indeks = {"odcisk_enkodera": odcisk, "sample_rate": sr, "hop": hop, "ccf": ccf, "kanaly": C,
+    indeks = {"codec_input": "pcm16_mono_v1", "odcisk_enkodera": odcisk, "sample_rate": sr, "hop": hop, "ccf": ccf, "kanaly": C,
               "klipy": {s: [int(przes[i]), int(klatki[i]), probki[i] / sr] for i, s in enumerate(sciezki)}}
     with open(os.path.join(args.wyjscie, "indeks.json"), "w", encoding="utf-8") as f:
         json.dump(indeks, f)

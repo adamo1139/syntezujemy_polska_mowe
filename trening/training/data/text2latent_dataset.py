@@ -11,7 +11,7 @@ import string
 
 # Ensure these local modules exist in your project structure
 from training.data.text_vocab import text_to_indices, VOCAB_LIST, normalize_text, wrap_lang_tags
-from training.data.audio_utils import ensure_sr
+from training.data.audio_utils import codec_pcm16_mono
 
 # espeak language codes for non-Hebrew languages
 _ESPEAK_LANG = {
@@ -372,20 +372,8 @@ class Text2LatentDataset(Dataset):
             raise FileNotFoundError(f"File not found: {wav_path}")
 
         interval = dict(start=int(row.start_frame), stop=int(row.end_frame)) if self.segmented else {}
-        wav_numpy, sr = sf.read(wav_path, dtype='float32', **interval)
-        wav = torch.from_numpy(wav_numpy).float()
-        
-        # Stereo to Mono
-        if wav.dim() > 1: 
-            wav = wav.mean(dim=1)
-        
-        # Resample
-        wav = ensure_sr(wav, sr, self.sample_rate, device='cpu')
-        
-        # Ensure [T] shape
-        if wav.dim() != 1:
-            if wav.dim() == 2: wav = wav.mean(dim=0)
-            else: raise RuntimeError(f"Bad shape {wav.shape} for {wav_path}")
+        wav_numpy, sr = sf.read(wav_path, dtype="float32", always_2d=True, **interval)
+        wav = codec_pcm16_mono(torch.from_numpy(wav_numpy), sr, self.sample_rate)
 
         # Safety: NaN/Inf
         if not torch.isfinite(wav).all():
@@ -408,8 +396,8 @@ class Text2LatentDataset(Dataset):
                 start, end = (int(row.previous_start), int(row.start_frame)) if self.segmented else (0, len(src))
                 count = min(end - start, int(np.ceil(width * self.latent_hop * src.samplerate / self.sample_rate)))
                 src.seek(end - count)
-                samples = src.read(count, dtype="float32", always_2d=True).mean(axis=1)
-                history = ensure_sr(torch.from_numpy(samples), src.samplerate, self.sample_rate, device="cpu").reshape(-1)
+                samples = src.read(count, dtype="float32", always_2d=True)
+                history = codec_pcm16_mono(torch.from_numpy(samples), src.samplerate, self.sample_rate)
         if not self.latents_dir:
             width *= self.latent_hop
         history = history[..., -width:]

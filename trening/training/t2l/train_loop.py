@@ -22,7 +22,7 @@ from torch.optim import AdamW
 from tqdm import tqdm
 
 from training.t2l.data_module import Text2LatentDataset, collate_text2latent
-from training.data.audio_utils import ensure_sr
+from training.data.audio_utils import codec_pcm16_mono
 from training.data.text_vocab import normalize_text, text_to_indices_multilang, wrap_lang_tags
 from training.utils import check_stats_provenance, compress_latents
 from training.t2l.builders import build_models
@@ -288,23 +288,9 @@ def train(
     if ref_wav_path_v1:
         if os.path.exists(ref_wav_path_v1):
             print(f"Loading inference reference for Voice 1 from {ref_wav_path_v1}")
-            ref_wav_np, sr = sf.read(ref_wav_path_v1)
-            ref_wav_torch_v1 = torch.from_numpy(ref_wav_np).float().to(device)
-            if ref_wav_torch_v1.dim() > 1:
-                ref_wav_torch_v1 = ref_wav_torch_v1.mean(dim=1)  # mono
-
-            # Resample to the codec's sample rate using high-quality resampler
-            _ref_sr = int(ae_cfg_json.get('sample_rate', 44100))
-            if sr != _ref_sr:
-                ref_wav_torch_v1 = ensure_sr(ref_wav_torch_v1, sr, _ref_sr, device=device)
-            else:
-                ref_wav_torch_v1 = ref_wav_torch_v1.unsqueeze(0)  # [1, T]
-
-            # enforce [1, T]
-            if ref_wav_torch_v1.dim() == 2 and ref_wav_torch_v1.size(0) != 1:
-                ref_wav_torch_v1 = ref_wav_torch_v1.mean(dim=0, keepdim=True)
-            elif ref_wav_torch_v1.dim() == 1:
-                ref_wav_torch_v1 = ref_wav_torch_v1.unsqueeze(0)
+            ref_wav_np, sr = sf.read(ref_wav_path_v1, dtype="float32", always_2d=True)
+            ref_wav_torch_v1 = codec_pcm16_mono(torch.from_numpy(ref_wav_np), sr,
+                                               ae_cfg_json.get("sample_rate", 44100)).to(device)[None]
         else:
             print(f"Warning: Inference reference for Voice 1 {ref_wav_path_v1} not found.")
             ref_wav_torch_v1 = None
@@ -1246,13 +1232,9 @@ def train(
                             )
 
                             # Load reference.wav
-                            vc_ref_np, vc_ref_sr = sf.read(vc_ref_path)
-                            vc_ref_wav = torch.from_numpy(vc_ref_np).float()
-                            if vc_ref_wav.dim() > 1:
-                                vc_ref_wav = vc_ref_wav.mean(dim=-1)
-                            vc_ref_wav = ensure_sr(vc_ref_wav, vc_ref_sr, ae_sample_rate, device=device)
-                            if vc_ref_wav.dim() == 1:
-                                vc_ref_wav = vc_ref_wav.unsqueeze(0)  # [1, T]
+                            vc_ref_np, vc_ref_sr = sf.read(vc_ref_path, dtype="float32", always_2d=True)
+                            vc_ref_wav = codec_pcm16_mono(torch.from_numpy(vc_ref_np), vc_ref_sr,
+                                                         ae_sample_rate).to(device)[None]
 
                             # Build reference latent
                             with torch.no_grad():

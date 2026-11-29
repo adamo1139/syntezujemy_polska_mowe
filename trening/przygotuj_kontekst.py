@@ -161,7 +161,8 @@ class Worker:
         for i, (text, audio, sr) in enumerate(align(self.get_model(), source, sentences)):
             path = folder / f"{key}_{i}.flac"
             pending = path.with_suffix(f".{suffix}.flac")
-            sf.write(pending, audio, sr, subtype="PCM_24")
+            pcm16 = np.clip(np.rint(audio * 32768), -32768, 32767).astype(np.int16)
+            sf.write(pending, pcm16, sr, subtype="PCM_16")
             os.replace(pending, path)
             clips.append((text, str(path)))
         pending = marker.with_suffix(f".{suffix}.tmp")
