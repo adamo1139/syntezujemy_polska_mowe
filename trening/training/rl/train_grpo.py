@@ -16,6 +16,7 @@ import queue
 import random
 import re
 import time
+from pathlib import Path
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -100,6 +101,39 @@ def sync_gradients(params):
     return True
 
 
+def log_iteration(run, record):
+    iteration = record["it"]
+    if iteration >= run.step:
+        metrics = {k: v for k, v in record.items() if isinstance(v, (int, float))}
+        run.log(metrics, step=iteration, commit=True)
+
+
+def start_wandb(cfg, start):
+    import wandb
+
+    folder = Path(cfg.out)
+    id_file = folder / "wandb_id.txt"
+    if not id_file.exists():
+        id_file.write_text(wandb.util.generate_id(), encoding="utf-8")
+    run = wandb.init(project=cfg.wandb, name=cfg.wandb_name, id=id_file.read_text().strip(),
+                     resume="allow", dir=str(folder.resolve()), config=vars(cfg))
+    if cfg.resume:
+        # Logs can extend beyond the last saved optimizer state after an interruption.
+        history = {}
+        for path in dict.fromkeys([Path(cfg.resume).parent / "grpo_log.jsonl", folder / "grpo_log.jsonl"]):
+            if path.exists():
+                with path.open(encoding="utf-8") as src:
+                    for line in src:
+                        if not line.endswith("\n"):  # partially written last record
+                            continue
+                        rec = json.loads(line)
+                        if run.step <= rec["it"] < start:
+                            history[rec["it"]] = rec
+        for iteration in sorted(history):
+            log_iteration(run, history[iteration])
+    return run
+
+
 def train_grpo(cfg, asr=None):
     """cfg: the CLI namespace (cli.py). asr: optional (wav, sr, target_text, lang) -> error rate in [0, 1];
     default Parakeet Ultra WER against the CSV's `asr_text_col` (one Parakeet runtime per scoring worker)."""
@@ -148,7 +182,10 @@ def train_grpo(cfg, asr=None):
     ema = {k: v.detach().clone() for k, v in vf.state_dict().items()} if cfg.ema > 0 else None
     start = 1
     if cfg.resume:
-        rs = torch.load(cfg.resume, map_location=dev, weights_only=False)
+        rs = torch.load(cfg.resume, map_location="cpu", weights_only=False, mmap=zipfile.is_zipfile(cfg.resume))
+        expected = getattr(cfg, "resume_iter", None)
+        if expected is not None and rs["iter"] != expected:
+            raise ValueError(f"{cfg.resume}: saved iteration {rs['iter']}, requested {expected}")
         vf.load_state_dict(rs["vf"])
         opt.load_state_dict(rs["opt"])
         sched.load_state_dict(rs["sched"])
@@ -156,6 +193,7 @@ def train_grpo(cfg, asr=None):
             ema = {k: v.to(dev) for k, v in rs["ema"].items()}
         start = rs["iter"] + 1
         print(f"[grpo] resumed {cfg.resume} at iteration {rs['iter']}")
+        del rs
 
     # ---- prompts and references from the dataset CSV, through the T2L dataset's text pipeline
     ds = Text2LatentDataset(cfg.data, sample_rate=sr, hop_length=hop,
@@ -284,8 +322,10 @@ def train_grpo(cfg, asr=None):
         ck["grpo"] = dict(iter=it, base_step=int(base.get("global_step", 0)), ema=cfg.ema, config=vars(cfg))
         path = os.path.join(cfg.out, f"ckpt_step_{ck['global_step']}.pt")
         torch.save(ck, path)
+        state_path = os.path.join(cfg.out, "train_state.pt")
         torch.save(dict(vf=vf.state_dict(), ema=ema, opt=opt.state_dict(), sched=sched.state_dict(), iter=it),
-                   os.path.join(cfg.out, "train_state.pt"))
+                   state_path + ".tmp")
+        os.replace(state_path + ".tmp", state_path)
         print(f"[grpo] saved {path}")
 
     @torch.no_grad()
@@ -297,6 +337,7 @@ def train_grpo(cfg, asr=None):
                 ema[k].copy_(v)
 
     gen = torch.Generator(device=dev).manual_seed(cfg.seed + start)
+    run = start_wandb(cfg, start) if rank == 0 and getattr(cfg, "wandb", None) else None
     log = open(os.path.join(cfg.out, "grpo_log.jsonl"), "a", encoding="utf-8") if rank == 0 else None
     scoring_device = torch.device(cfg.score_device or cfg.device)
     pool = ThreadPoolExecutor(max_workers=cfg.score_workers,
@@ -359,6 +400,8 @@ def train_grpo(cfg, asr=None):
                    kinds=[p["kind"] for p in prompts], n_steps=[r["n_steps"] for r in rolls])
         log.write(json.dumps(rec) + "\n")
         log.flush()
+        if run is not None:
+            log_iteration(run, rec)
         print(f"[grpo] it {it}: err {rec['err']:.4f} sim {rec['sim']:.4f} mos {rec['mos']:.2f} loss {rec['loss']:+.2e} "
               f"kl {rec['kl']:.2e} ratio {rec['ratio']:.5f} clip {rec['clipfrac']:.2f} gn {rec['grad_norm']:.2e} "
               f"lr {rec['lr']:.2e} skip {rec['skipped']} {rec['sec']} s", flush=True)
@@ -367,3 +410,5 @@ def train_grpo(cfg, asr=None):
     pool.shutdown()
     if log is not None:
         log.close()
+    if run is not None:
+        run.finish()

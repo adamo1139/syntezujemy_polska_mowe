@@ -20,6 +20,9 @@ def main():
     p.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     p.add_argument("--score_device", default=None, help="device of the reward models (default: --device)")
     p.add_argument("--resume", default=None, help="train_state.pt of an earlier run (pass that run's original --ckpt)")
+    p.add_argument("--resume_iter", type=int, help="require the resume state to be from exactly this GRPO iteration")
+    p.add_argument("--wandb", metavar="PROJECT", help="log iteration metrics to this Weights & Biases project")
+    p.add_argument("--wandb_name", help="display name for the W&B run")
     p.add_argument("--seed", type=int, default=1234)
     # iteration (paper Sec 3.3)
     p.add_argument("--iters", type=int, default=1000)
@@ -61,6 +64,8 @@ def main():
     p.add_argument("--dp_ref_max_frames", type=int, default=None, help="duration predictor's crop (default: --ref_max_frames)")
     p.add_argument("--save_every", type=int, default=250)
     args = p.parse_args()
+    if args.resume_iter is not None and not args.resume:
+        p.error("--resume_iter requires --resume")
     if int(os.environ.get("WORLD_SIZE", "1")) == 1:
         train_grpo(args)
         return
