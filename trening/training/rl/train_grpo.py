@@ -23,6 +23,7 @@ import torch
 
 from training.data.text_vocab import text_to_indices, wrap_lang_tags
 from training.rl import flow_grpo as fg
+from training.t2l.models.text_encoder import pack_context
 from training.t2l.builders import build_models
 from training.t2l.data_module import Text2LatentDataset
 from training.t2l.sampling import build_reference_only, get_latent_mask
@@ -73,15 +74,19 @@ def _load_ae(ae_encoder, ae_decoder, path):
         ck = load_file(path, device="cpu")
     else:
         ck = torch.load(path, map_location="cpu", weights_only=False)
+    if "ae_config" in ck:
+        from bluecodec.autoencoder.latent_decoder import LatentDecoder1D
+        ae_decoder = LatentDecoder1D(cfg=dict(ck["ae_config"]["decoder"])).to(next(ae_encoder.parameters()).device)
     for mod, name in ((ae_encoder, "encoder"), (ae_decoder, "decoder")):
         sd = ck[name] if name in ck else {k[len(name) + 1:]: v for k, v in ck.items() if k.startswith(name + ".")}
         mod.load_state_dict(sd, strict=True)
+    return ae_decoder
 
 
 def train_grpo(cfg, asr=None):
     """cfg: the CLI namespace (cli.py). asr: optional (wav, sr, target_text, lang) -> error rate in [0, 1];
-    default Whisper WER against the CSV's `asr_text_col` (one Whisper per scoring worker)."""
-    from training.rl.rewards import DNSMOS, SpeakerSim, WhisperASR
+    default Parakeet Ultra WER against the CSV's `asr_text_col` (one Parakeet runtime per scoring worker)."""
+    from training.rl.rewards import DNSMOS, SpeakerSim, ParakeetASR
 
     dev = torch.device(cfg.device)
     os.makedirs(cfg.out, exist_ok=True)
@@ -91,10 +96,10 @@ def train_grpo(cfg, asr=None):
     sr, ccf, ld, ns = full["ae"].get("sample_rate", 44100), ttl["chunk_compress_factor"], ttl["latent_dim"], ttl["normalizer"]["scale"]
 
     # ---- models: everything frozen but the VF
-    te, ref_enc, vf, _, dp, ae_encoder, ae_decoder, mel_spec, hop = build_models(ttl, full["ae"], sr, dev, dp_ckpt_path=cfg.dp_ckpt)
+    te, ref_enc, vf, _, dp, ae_encoder, ae_decoder, mel_spec, hop = build_models(ttl, full["ae"], sr, dev, dp_ckpt_path=cfg.dp_ckpt, dp_cfg=full.get("dp", {}))
     if dp is None:
         raise FileNotFoundError(f"duration predictor not loaded from {cfg.dp_ckpt}")
-    _load_ae(ae_encoder, ae_decoder, cfg.ae_checkpoint)
+    ae_decoder = _load_ae(ae_encoder, ae_decoder, cfg.ae_checkpoint)
     base = torch.load(cfg.ckpt, map_location="cpu", weights_only=False)
     for mod, key in ((te, "text_encoder"), (ref_enc, "reference_encoder"), (vf, "vf_estimator")):
         mod.load_state_dict(base[key], strict=True)
@@ -142,7 +147,7 @@ def train_grpo(cfg, asr=None):
         if cfg.asr_text_col not in df.columns:
             raise ValueError(f"the ASR reward needs the words of each row: no '{cfg.asr_text_col}' column in {cfg.data}")
         for _ in range(cfg.score_workers):
-            asrs.put(WhisperASR(cfg.asr_model, cfg.score_device or cfg.device))
+            asrs.put(ParakeetASR(cfg.asr_model, cfg.score_device or cfg.device))
     else:
         for _ in range(cfg.score_workers):
             asrs.put(asr)
@@ -185,7 +190,11 @@ def train_grpo(cfg, asr=None):
         ids = text_to_indices(ipa, lang=lang)
         return wrap_lang_tags(ids, lang) if lang_tags else ids
 
-    prompts_pool = [(df["text"].iloc[i], targets[i], df["lang"].iloc[i]) for i in rows]
+    left = df["left_context"].fillna("").tolist() if "left_context" in df else [""] * len(df)
+    if cfg.text_only:
+        numeric = re.compile(r"\d|\b[IVXLCDM]{2,}\b")
+        rows = [i for i in rows if not any(numeric.search(t) for t in (df["text"].iloc[i], targets[i], left[i]))]
+    prompts_pool = [(df["text"].iloc[i], targets[i], df["lang"].iloc[i], left[i]) for i in rows]
     prompts_pool = [p for p in prompts_pool if len(to_ids(p[0], p[2])) <= cfg.max_tokens]
     if not prompts_pool or not refs:
         raise ValueError(f"{len(prompts_pool)} prompts within --max_tokens {cfg.max_tokens} and {len(refs)} 3-10 s "
@@ -195,16 +204,16 @@ def train_grpo(cfg, asr=None):
 
     def pick_prompt():
         for _ in range(100):                                   # a hard case can exceed --max_tokens: draw again
-            ipa, target, lang = rng.choice(prompts_pool)
+            ipa, target, lang, previous = rng.choice(prompts_pool)
             kind = "row"
             if rng.random() < cfg.hard_frac and len(ipa.split()) >= 3:
                 kind, ipa, text = hard_variant(ipa, target if has_text else None, rng.choice(("lwr", "smr", "gsr")), rng)
                 target = text if has_text else ipa
             ids = to_ids(ipa, lang)
             if len(ids) <= cfg.max_tokens:
-                return dict(ids=ids, target=target, lang=lang, kind=kind, ref=rng.choice(refs))
-        ipa, target, lang = rng.choice(prompts_pool)          # every draw too long: a plain prompt (always fits)
-        return dict(ids=to_ids(ipa, lang), target=target, lang=lang, kind="row", ref=rng.choice(refs))
+                return dict(ids=ids, target=target, lang=lang, previous=previous, kind=kind, ref=rng.choice(refs))
+        ipa, target, lang, previous = rng.choice(prompts_pool)          # every draw too long: a plain prompt (always fits)
+        return dict(ids=to_ids(ipa, lang), target=target, lang=lang, previous=previous, kind="row", ref=rng.choice(refs))
 
     @torch.no_grad()
     def rollout(pr):
@@ -213,8 +222,13 @@ def train_grpo(cfg, asr=None):
         tmask = torch.ones(1, 1, ids.shape[1], device=dev)
         dur = torch.exp(dp(ids, text_mask=tmask, style_dp=ref["style_dp"], return_log=True)).float().view(1)
         lmask = get_latent_mask((dur * sr).long(), hop, ccf)
-        h = te(ids, ref["style_ttl"], text_mask=tmask)
-        h_ref = te_ref(ids, ref["style_ttl"], text_mask=tmask)
+        ctx = None
+        if pr["previous"] and te.context_chars and base.get("text_audio_history"):
+            from training.data.text_vocab import normalize_text
+            prev = text_to_indices(normalize_text(pr["previous"]))[-te.context_chars:]
+            ctx = pack_context([(ids.new_tensor(prev), ids[0], ids[0, :0])])
+        h = te(ids, ref["style_ttl"], text_mask=tmask, context=ctx)
+        h_ref = te_ref(ids, ref["style_ttl"], text_mask=tmask, context=ctx)
         n_steps, window = fg.sample_window(rng, cfg.steps_min, cfg.steps_max, cfg.smin_lo, cfg.smin_hi, cfg.sde_steps)
         x, traj = fg.rollout(vf, h, ref["style_ttl"], lmask, tmask, cfg.G, ld * ccf, n_steps, window, cfg.noise_level, gen,
                              cfg.rollout_cfg, uncond)
@@ -226,8 +240,12 @@ def train_grpo(cfg, asr=None):
     def score(pr, wav):
         a = asrs.get()                                         # this worker's own ASR model
         try:
-            err = np.array([a(w, sr, pr["target"], pr["lang"]) for w in wav]) if a is not None and cfg.w_asr > 0 \
-                else np.zeros(len(wav))
+            if cfg.w_asr <= 0:
+                err = np.zeros(len(wav))
+            elif isinstance(a, ParakeetASR):
+                err = a.score_group(wav, sr, pr["target"])
+            else:
+                err = np.array([a(w, sr, pr["target"], pr["lang"]) for w in wav])
         finally:
             asrs.put(a)
         sim = sim_fn(wav, sr, pr["ref"]["ecapa"])

@@ -84,12 +84,12 @@ uv run python -m training.t2l.cli \
 
 ## 5. GRPO (optional)
 
-FlowTTS-GRPO post-training of the T2L vector field (arXiv 2606.23190), rewarding speaker similarity, Whisper WER and
+FlowTTS-GRPO post-training of the T2L vector field (arXiv 2606.23190), rewarding speaker similarity, Parakeet Ultra WER and
 DNSMOS. Only the vector field trains, so exported voices stay valid. Extra dependencies:
-`uv pip install speechbrain speechmos onnxruntime transformers`. The WER reward (`--w_asr`) needs a `transcript`
-column with each row's words; without one, pass `--w_asr 0` as below. Whisper transcribes in the row's language;
-English is scored through Whisper's English normaliser, other languages through its basic normaliser without
-diacritics. `train_grpo(cfg, asr=...)` takes any other `(wav, sr, target, lang) -> error rate` callable, e.g. a phone
+`uv pip install speechbrain speechmos librosa onnxruntime kestrel==0.9.1`. The WER reward (`--w_asr`) needs a `transcript`
+column with each row's words; without one, pass `--w_asr 0` as below. The default ASR model is `moondream/parakeet-ultra` (or pass its local snapshot directory to
+`--asr_model`). Each scoring worker transcribes a group at 16 kHz. WER tokenization ignores case and punctuation
+and preserves Polish diacritics on both sides. `train_grpo(cfg, asr=...)` takes any other `(wav, sr, target, lang) -> error rate` callable, e.g. a phone
 error rate against the IPA for a language without orthographic text.
 
 Hard cases (Sec 2.5): `--hard_frac` of the prompts get a word repeated 3-5 times (lwr), 2-3 words repeated 2-3 times

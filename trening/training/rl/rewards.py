@@ -1,10 +1,13 @@
 """Rewards for FlowTTS-GRPO (arXiv 2606.23190, Sec 2.3): speaker similarity, ASR error rate and DNSMOS.
 
-Reward models are imported when built: `pip install speechbrain speechmos onnxruntime transformers`.
+Reward models are imported when built: `pip install speechbrain speechmos librosa onnxruntime kestrel==0.9.1`.
 The ASR reward is any callable `asr(wav, sr, text, lang) -> error rate in [0, 1]`.
 """
 
 import os
+import re
+import unicodedata
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -34,19 +37,9 @@ def error_rate(ref, hyp):
     return min(1.0, d[-1] / max(1, len(ref)))
 
 
-_BASIC = None
-
-
-def words(text, english=None):
-    """WER words. `english`: Whisper's English normaliser (the tokenizer's `normalize`), for English text; otherwise
-    Whisper's BasicTextNormalizer without diacritics (lower case, punctuation and symbols removed), Russian ё -> е."""
-    global _BASIC
-    if english is not None:
-        return english(text).split()
-    if _BASIC is None:
-        from transformers.models.whisper.english_normalizer import BasicTextNormalizer
-        _BASIC = BasicTextNormalizer(remove_diacritics=True)
-    return _BASIC(text.replace("ё", "е").replace("Ё", "Е")).split()
+def words(text):
+    """Case-insensitive WER tokens, retaining Polish letters in canonical Unicode form."""
+    return re.findall(r"[^\W_]+", unicodedata.normalize("NFC", text.casefold()))
 
 
 class SpeakerSim:
@@ -103,19 +96,32 @@ class DNSMOS:
         return float(self._run(w16, sr=16000)["ovrl_mos"])
 
 
-class WhisperASR:
-    """Word error rate of a Whisper transcript in the prompt's language against its orthographic text (the paper's
-    1 - WER reward). English goes through Whisper's English normaliser, other languages through `words`."""
+class ParakeetASR:
+    """Score one rollout group with Parakeet Ultra, using the same Polish tokenization on both sides."""
 
-    def __init__(self, model="openai/whisper-large-v3", device="cpu"):
-        from transformers import pipeline
+    def __init__(self, model="moondream/parakeet-ultra", device="cpu"):
+        from huggingface_hub import snapshot_download
+        from kestrel.models.parakeet_tdt.runtime import ParakeetTdtRuntime
 
-        dev = torch.device(device)
-        self.pipe = pipeline("automatic-speech-recognition", model=model, device=dev,
-                             torch_dtype=torch.float16 if dev.type == "cuda" else torch.float32)
+        path = model if os.path.isdir(model) else snapshot_download(
+            model, allow_patterns=["config.json", "model.safetensors", "tokenizer.json"]
+        )
+        cfg = SimpleNamespace(model_path=path, device=device, cpu_threads=min(4, torch.get_num_threads()))
+        self.runtime = ParakeetTdtRuntime(cfg)
+
+    @torch.inference_mode()
+    def score_group(self, wavs, sr, text):
+        audio = _to_16k(wavs, sr).clamp(-1, 1).numpy()
+        ref = words(text)
+        errors = []
+        capacity = self.runtime.batch_capacity
+        for start in range(0, len(audio), capacity):
+            inputs = [{"audio": w, "sample_rate": 16000} for w in audio[start:start + capacity]]
+            for result in self.runtime.forward("transcribe", inputs):
+                if isinstance(result, Exception):
+                    raise result
+                errors.append(error_rate(ref, words(result["text"])))
+        return np.asarray(errors)
 
     def __call__(self, wav, sr, text, lang=None):
-        out = self.pipe({"raw": _to_16k(wav, sr)[0].numpy(), "sampling_rate": 16000},
-                        generate_kwargs={"task": "transcribe", "num_beams": 1, **({"language": lang} if lang else {})})
-        en = self.pipe.tokenizer.normalize if lang == "en" else None
-        return error_rate(words(text, en), words(out["text"], en))
+        return float(self.score_group(wav, sr, text)[0])
