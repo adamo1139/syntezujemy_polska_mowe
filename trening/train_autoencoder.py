@@ -491,6 +491,7 @@ def sync_weights(modules, from_rank0=False):
 def evaluate(encoder, decoder, mel_transform, input_wav_path, output_dir, step, device, target_sr, rank, keep_decoder_eval=False, opus_kbps=None):
     if rank != 0: return
     encoder.eval(); decoder.eval()
+    saved_path = None
     try:
         # soundfile zamiast torchaudio.load: to drugie wymaga torchcodec i ffmpeg tylko po to, żeby wczytać jeden plik
         _wav_np, sr = sf.read(input_wav_path, dtype="float32", always_2d=True)   # [T, C]
@@ -514,9 +515,11 @@ def evaluate(encoder, decoder, mel_transform, input_wav_path, output_dir, step, 
         os.makedirs(output_dir, exist_ok=True)
         output_path = os.path.join(output_dir, f"step_{step}_{os.path.basename(input_wav_path)}_recon.wav")
         sf.write(output_path, y_hat_final.cpu().numpy(), target_sr)
+        saved_path = output_path
     except Exception as e: print(f"Evaluation failed: {e}")
     encoder.train()
     if not keep_decoder_eval: decoder.train()   # a frozen decoder stays in eval (BatchNorm running stats)
+    return saved_path
 
 @torch.no_grad()
 def heldout_recon(encoder, decoder, mel_transform, mel_transforms_loss, clips, device, inputs=None):
@@ -684,6 +687,8 @@ def main():
     parser.add_argument('--seed', type=int, default=1234)
     parser.add_argument('--finetune', action='store_true', help='With --resume: load the weights only (fresh optimizer and schedule, step 0)')
     parser.add_argument('--lr', type=float, default=None, help='Peak learning rate (overrides ae.train.lr)')
+    parser.add_argument('--wandb', metavar='PROJECT', help='Projekt Weights & Biases')
+    parser.add_argument('--wandb_name', help='Nazwa przebiegu w Weights & Biases')
     parser.add_argument('--checkpoint_dir', type=str, default='checkpoints/ae', help='Checkpoints, logs and eval audio')
     parser.add_argument('--total_steps', type=int, default=1500000, help='Loop length and cosine T_max')
     parser.add_argument('--batch_size', type=int, default=None, help='Per-process batch size (overrides ae.train.batch_size)')
@@ -1066,9 +1071,25 @@ def main():
         for m in dec_bns: m.eval()
     set_train_modes()
 
+    run = None
+    metrics = {}
+    if args.wandb and dist.get_rank() == 0:
+        import wandb
+        run_id = ckpt.get("wandb_id") if step > 0 and ckpt else None
+        run = wandb.init(project=args.wandb, name=args.wandb_name, dir=ckpt_dir,
+                         id=run_id, resume="allow" if run_id else None,
+                         config={**vars(args), "ae": ae_cfg, "world_size": dist.get_world_size()})
+        run.define_metric("*", step_metric="training_step")
+
+    def log_scalar(name, value, step):
+        writer.add_scalar(name, value, step)
+        if run is not None:
+            metrics[name] = value
+
     def save(step):
         assert all(torch.equal(v.detach().cpu(), frozen_ref[k]) for k, v in frozen_state().items()), "frozen state changed"
         extra = {"ae_config": ae_cfg, "stage": 1 if args.encoder_only else 2 if args.stage2 else "dekoder" if args.decoder_only else 0}
+        if run is not None: extra["wandb_id"] = run.id
         if args.stage2: extra["dec_trainable_from"] = dec_from
         if ema_decay > 0:
             extra["encoder_ema"] = enc_ema.state_dict()
@@ -1144,14 +1165,14 @@ def main():
                 dist.broadcast(val, 0)
                 lr_sched.report(val.item())
                 if args.local_rank == 0:
-                    writer.add_scalar("Loss/Heldout_Recon", val.item(), step)
+                    log_scalar("Loss/Heldout_Recon", val.item(), step)
                     logger.info(f"step {step}: held-out recon {val.item():.4f}, best {lr_sched.best:.4f}, lr {lr * lr_sched.scale:.2e}")
             
             if args.local_rank == 0:
                 g_meter.update(loss_g); d_meter.update(loss_d); mel_meter.update(loss_mel)
                 if step % 10 == 0:
-                    writer.add_scalar("Loss/Generator", loss_g, step); writer.add_scalar("Loss/Discriminator", loss_d, step); writer.add_scalar("Loss/Mel", loss_mel, step); writer.add_scalar("Training/LR", lr_sched.get_last_lr()[0], step)
-                    for name, value in extras.items(): writer.add_scalar(f"Loss/{name}", value, step)
+                    log_scalar("Loss/Generator", loss_g, step); log_scalar("Loss/Discriminator", loss_d, step); log_scalar("Loss/Mel", loss_mel, step); log_scalar("Training/LR", lr_sched.get_last_lr()[0], step)
+                    for name, value in extras.items(): log_scalar(f"Loss/{name}", value, step)
                 # Pasek pokazuje średnią z ostatnich 2 epok. Oryginał pokazywał średnią od startu przebiegu, która spada
                 # jeszcze długo po tym, jak bieżąca strata przestała się zmieniać.
                 pbar.set_postfix({"Step": step, "G": f"{g_meter.recent:.4f}", "D": f"{d_meter.recent:.4f}", "Mel": f"{mel_meter.recent:.4f}", "LR": f"{lr_sched.get_last_lr()[0]:.2e}"})
@@ -1160,9 +1181,11 @@ def main():
                 # próbka odsłuchowa niezależnie od zapisu punktu kontrolnego (--eval_every; domyślnie razem z zapisem)
                 if step % (args.eval_every or train_cfg['save_interval']) == 0:
                     if args.eval_input:
-                        evaluate(enc_ema, dec_ema, mel_transform_input, args.eval_input, os.path.join(ckpt_dir, "eval"), step, device,
+                        sample_path = evaluate(enc_ema, dec_ema, mel_transform_input, args.eval_input, os.path.join(ckpt_dir, "eval"), step, device,
                                  data_cfg['sample_rate'], args.local_rank, keep_decoder_eval=args.encoder_only,
                                  opus_kbps=args.opus_kbps if args.opus_prob else None)
+                        if run is not None and sample_path:
+                            metrics["audio/rekonstrukcja"] = wandb.Audio(sample_path)
                         set_train_modes()   # evaluate() leaves BatchNorm in train mode
                 # przy --avg_every liczone po uśrednieniu wag, o ile --heldout_every jest wielokrotnością --avg_every
                 if heldout is not None and step % args.heldout_every == 0:
@@ -1172,16 +1195,16 @@ def main():
                     if "opus" in heldout:
                         paired = heldout_recon(_mod(enc_ema), _mod(dec_ema), mel_transform_input,
                                                heldout["logmel_full"], heldout["clips"], device, heldout["opus"])
-                        writer.add_scalar("Loss/Heldout_Opus_do_oryginalu_LogMel_Full", paired, step)
+                        log_scalar("Loss/Heldout_Opus_do_oryginalu_LogMel_Full", paired, step)
                     set_train_modes()   # heldout_recon() leaves the models in eval mode
-                    writer.add_scalar("Loss/Heldout_Recon", _rec, step)
-                    writer.add_scalar("Loss/Heldout_LogMel_Full", _full, step)
+                    log_scalar("Loss/Heldout_Recon", _rec, step)
+                    log_scalar("Loss/Heldout_LogMel_Full", _full, step)
                     _lin = heldout_linie(_mod(enc_ema), _mod(dec_ema), mel_transform_input, heldout["clips"], device)
                     set_train_modes()
-                    writer.add_scalar("Loss/Heldout_Linie", _lin, step)
+                    log_scalar("Loss/Heldout_Linie", _lin, step)
                     _mod_h = heldout_modulacja(_mod(enc_ema), _mod(dec_ema), mel_transform_input, heldout["clips"], device)
                     set_train_modes()
-                    writer.add_scalar("Loss/Heldout_Modulacja", _mod_h, step)
+                    log_scalar("Loss/Heldout_Modulacja", _mod_h, step)
                     _ut = ""
                     if args.heldout_utmos:
                         if "utmos" not in heldout:
@@ -1193,11 +1216,14 @@ def main():
                         _u = heldout_utmos(_mod(enc_ema), _mod(dec_ema), mel_transform_input, heldout["clips"], device,
                                            heldout["utmos"], data_cfg['sample_rate'])
                         set_train_modes()
-                        writer.add_scalar("Loss/Heldout_UTMOS", _u, step)
-                        writer.add_scalar("Loss/Heldout_UTMOS_oryginal", heldout["utmos_oryginal"], step)
+                        log_scalar("Loss/Heldout_UTMOS", _u, step)
+                        log_scalar("Loss/Heldout_UTMOS_oryginal", heldout["utmos_oryginal"], step)
                         _ut = f", UTMOS {_u:.3f} (oryginały {heldout['utmos_oryginal']:.3f})"
                     logger.info(f"step {step}: odłożone klipy — recon {_rec:.4f}, log-mel całe pasmo {_full:.4f}, prążki {_lin:.4f}, modulacja {_mod_h:.4f}{_ut} ({time.time() - _t:.1f} s)")
                     if device.type == "cuda": torch.cuda.empty_cache()   # bufory oceny (długie klipy, UTMOS) nie zostają na trening
+                if metrics:
+                    run.log({"training_step": step, **metrics})
+                    metrics.clear()
             if prof:
                 prof.mark("reszta pętli (harmonogram, uśrednianie, log, zapis)")
                 if prof.n == args.profile:
@@ -1207,6 +1233,8 @@ def main():
         epoch += 1
     if args.local_rank == 0 and step >= args.total_steps and last_saved != step - 1:
         save(step - 1)   # the final weights, whatever save_interval is
+    if writer is not None: writer.close()
+    if run is not None: run.finish()
     dist.destroy_process_group()
 
 if __name__ == "__main__": main()
