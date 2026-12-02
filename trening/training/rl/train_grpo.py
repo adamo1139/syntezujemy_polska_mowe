@@ -15,6 +15,7 @@ import os
 import queue
 import random
 import re
+import secrets
 import time
 from pathlib import Path
 import zipfile
@@ -114,7 +115,7 @@ def start_wandb(cfg, start):
     folder = Path(cfg.out)
     id_file = folder / "wandb_id.txt"
     if not id_file.exists():
-        id_file.write_text(wandb.util.generate_id(), encoding="utf-8")
+        id_file.write_text(secrets.token_hex(8), encoding="utf-8")
     run = wandb.init(project=cfg.wandb, name=cfg.wandb_name, id=id_file.read_text().strip(),
                      resume="allow", dir=str(folder.resolve()), config=vars(cfg))
     if cfg.resume:
@@ -131,6 +132,27 @@ def start_wandb(cfg, start):
                             history[rec["it"]] = rec
         for iteration in sorted(history):
             log_iteration(run, history[iteration])
+    return run
+
+
+def init_wandb_for_ranks(cfg, start, rank, world, device):
+    if not getattr(cfg, "wandb", None):
+        return None
+    if world == 1:
+        return start_wandb(cfg, start)
+
+    run = None
+    error = [None]
+    cause = None
+    if rank == 0:
+        try:
+            run = start_wandb(cfg, start)
+        except Exception as exc:
+            cause = exc
+            error[0] = f"W&B initialization failed on rank 0: {type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(error, src=0, device=device)
+    if error[0]:
+        raise RuntimeError(error[0]) from cause
     return run
 
 
@@ -337,7 +359,7 @@ def train_grpo(cfg, asr=None):
                 ema[k].copy_(v)
 
     gen = torch.Generator(device=dev).manual_seed(cfg.seed + start)
-    run = start_wandb(cfg, start) if rank == 0 and getattr(cfg, "wandb", None) else None
+    run = init_wandb_for_ranks(cfg, start, rank, world, dev)
     log = open(os.path.join(cfg.out, "grpo_log.jsonl"), "a", encoding="utf-8") if rank == 0 else None
     scoring_device = torch.device(cfg.score_device or cfg.device)
     pool = ThreadPoolExecutor(max_workers=cfg.score_workers,
