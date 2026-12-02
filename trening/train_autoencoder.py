@@ -11,6 +11,7 @@ import argparse
 import random
 import logging
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 import torch.nn as nn
@@ -25,7 +26,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
 import torch.distributed as dist
 
-from dataset import TTSDataset, collate_fn, collate_fn_edge
+from dataset import TTSDataset, collate_fn, collate_fn_edge, collate_opus, decoder_input
 from bluecodec.audio_utils import ensure_sr
 from bluecodec.autoencoder.latent_encoder import LatentEncoder
 from bluecodec.autoencoder.latent_decoder import LatentDecoder1D, supertonic3_decoder_state
@@ -324,14 +325,20 @@ def train_step(batch, encoder, decoder, mpd, mrd, mel_transform_input, mel_trans
     # recon_only: no adversarial or feature-matching terms for the generator.
     # encoder_only: the frozen decoder stays in the graph, so gradients reach the encoder through it.
     lambda_adv, lambda_fm = 1.0, 0.1
-    batch, lengths = batch if isinstance(batch, (tuple, list)) else (batch, None)   # lengths: edge-aware batches
-    audio = batch.to(device)
+    if isinstance(batch, dict):
+        audio = batch["target"].to(device)
+        encoder_audio = batch["input"].to(device)
+        lengths = batch["lengths"]
+    else:
+        batch, lengths = batch if isinstance(batch, (tuple, list)) else (batch, None)
+        audio = batch.to(device)
+        if audio.dim() == 2: audio = audio.unsqueeze(1)
+        encoder_audio = audio
     if prof: prof.mark("czekanie na dane + kopia na GPU")
-    if audio.dim() == 2: audio = audio.unsqueeze(1) 
 
     with torch.no_grad():
-        mel = mel_transform_input(audio.squeeze(1))
-    
+        mel = mel_transform_input(encoder_audio.squeeze(1))
+
     z = encoder(mel)
     mask = None
     if lengths is not None:
@@ -481,7 +488,7 @@ def sync_weights(modules, from_rank0=False):
         print(f"[avg] rank {dist.get_rank()}: {'start z karty 0' if from_rank0 else 'średnia'}, suma kontrolna {flat.double().sum().item():.6f}, {flat.numel() / 1e6:.1f}M wartości", flush=True)
 
 
-def evaluate(encoder, decoder, mel_transform, input_wav_path, output_dir, step, device, target_sr, rank, keep_decoder_eval=False):
+def evaluate(encoder, decoder, mel_transform, input_wav_path, output_dir, step, device, target_sr, rank, keep_decoder_eval=False, opus_kbps=None):
     if rank != 0: return
     encoder.eval(); decoder.eval()
     try:
@@ -489,7 +496,10 @@ def evaluate(encoder, decoder, mel_transform, input_wav_path, output_dir, step, 
         _wav_np, sr = sf.read(input_wav_path, dtype="float32", always_2d=True)   # [T, C]
         wav = torch.from_numpy(_wav_np).T                                          # [C, T]
         if sr != target_sr: wav = ensure_sr(wav, sr, target_sr)
-        wav = wav.mean(dim=0, keepdim=True).to(device)
+        wav = wav.mean(dim=0, keepdim=True)
+        if opus_kbps is not None:
+            wav = decoder_input(wav[0], opus=True, kbps=opus_kbps)[None]
+        wav = wav.to(device)
         with torch.no_grad():
             enc_mod = encoder.module if isinstance(encoder, DDP) else encoder
             dec_mod = decoder.module if isinstance(decoder, DDP) else decoder
@@ -509,12 +519,13 @@ def evaluate(encoder, decoder, mel_transform, input_wav_path, output_dir, step, 
     if not keep_decoder_eval: decoder.train()   # a frozen decoder stays in eval (BatchNorm running stats)
 
 @torch.no_grad()
-def heldout_recon(encoder, decoder, mel_transform, mel_transforms_loss, clips, device):
+def heldout_recon(encoder, decoder, mel_transform, mel_transforms_loss, clips, device, inputs=None):
     encoder.eval(); decoder.eval()
     total = 0.0
-    for wav in clips:
+    for i, wav in enumerate(clips):
         wav = wav.to(device).unsqueeze(0)
-        y_hat = decoder(encoder(mel_transform(wav))).reshape(1, -1)
+        enc_wav = inputs[i].to(device).unsqueeze(0) if inputs is not None else wav
+        y_hat = decoder(encoder(mel_transform(enc_wav))).reshape(1, -1)
         n = min(y_hat.shape[-1], wav.shape[-1])
         total += recon_l1(wav[..., :n], y_hat[..., :n], mel_transforms_loss).item()
     return total / len(clips)
@@ -685,6 +696,10 @@ def main():
     parser.add_argument('--official_onnx', type=str, default=None, help='Local official vocoder.onnx (default: downloaded)')
     parser.add_argument('--init_encoder', type=str, default=None, help='Encoder init: AE .pt checkpoint or BlueCodec .safetensors (fresh optimizer, step 0)')
     # --- Dotrenowanie samego dekodera (enkoder zamrożony: latenty, statystyki i model tekst->latenty bez zmian) ---
+    parser.add_argument('--opus_prob', type=float, default=0.0,
+                        help='Fraction of clean training crops passed through Opus before the frozen encoder. '
+                             'Uses WAV/FLAC entries from the codec manifests as clean targets.')
+    parser.add_argument('--opus_kbps', type=int, default=128, help='Opus bitrate setting as in generuj.py')
     parser.add_argument('--decoder_only', action='store_true',
                         help='Zamrożony enkoder, uczą się dekoder i dyskryminatory; start z --init_ae (albo --resume)')
     parser.add_argument('--init_ae', type=str, default=None, help='Kodek startowy (.pt z "encoder" i "decoder", np. ae_wsm_210_220.pt)')
@@ -806,13 +821,20 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     
+    if not 0 <= args.opus_prob <= 1 or not 6 <= args.opus_kbps <= 256:
+        parser.error("--opus_prob must be in [0,1] and --opus_kbps in [6,256]")
+    if args.opus_prob and (not args.decoder_only or data_cfg["sample_rate"] != 48000):
+        parser.error("--opus_prob requires --decoder_only and 48 kHz")
     if args.segment_sec:
         data_cfg['segment_size'] = int(round(args.segment_sec * data_cfg['sample_rate'] / CHUNK)) * CHUNK   # pełne porcje 3072
     dataset = TTSDataset(data_cfg['train_metadata'], sample_rate=data_cfg['sample_rate'], segment_size=data_cfg.get('segment_size'),
-                         end_crop_prob=0.5 if args.edge_aware else 0.0, drop_list=args.drop_list)
+                         end_crop_prob=0.5 if args.edge_aware else 0.0, drop_list=args.drop_list, lossless_only=bool(args.opus_prob))
+    collate = collate_fn_edge if args.edge_aware else collate_fn
+    if args.opus_prob:
+        collate = partial(collate_opus, probability=args.opus_prob, kbps=args.opus_kbps, edge=args.edge_aware)
     sampler = DistributedSampler(dataset)
     dataloader = DataLoader(dataset, batch_size=args.batch_size or train_cfg['batch_size'], sampler=sampler, num_workers=args.num_workers if args.num_workers is not None else train_cfg['num_workers'],
-                            collate_fn=collate_fn_edge if args.edge_aware else collate_fn, pin_memory=True, persistent_workers=True, prefetch_factor=2)
+                            collate_fn=collate, pin_memory=True, persistent_workers=True, prefetch_factor=2)
     decoder_cfg = dict(ae_cfg['decoder'])
     if args.decoder_pad_mode: decoder_cfg['pad_mode'] = args.decoder_pad_mode
     if args.decoder_head == 'istft':
@@ -991,13 +1013,13 @@ def main():
         for i, g in enumerate(opt_g.param_groups):
             g['base_lr'], g['ramp_from'] = (lr, None) if i < n_enc_groups else (lr * dec_lr_scale, dec_from)
         for g in opt_d.param_groups: g['base_lr'], g['ramp_from'] = lr, None
-        val_ds = TTSDataset(data_cfg['val_metadata'], sample_rate=data_cfg['sample_rate'])
+        val_ds = TTSDataset(data_cfg['val_metadata'], sample_rate=data_cfg['sample_rate'], lossless_only=bool(args.opus_prob))
         val_clips = [val_ds[i][:data_cfg.get('segment_size')] for i in range(min(len(val_ds), train_cfg.get('val_clips', 64)))]
         eval_interval = train_cfg.get('eval_interval', 10000)
     # Ocena na odłożonych klipach (--heldout_every): stała pula, te same klipy za każdym razem, tylko karta 0.
     heldout = None
     if args.heldout_every > 0 and args.local_rank == 0:
-        _val_ds = TTSDataset(data_cfg['val_metadata'], sample_rate=data_cfg['sample_rate'])
+        _val_ds = TTSDataset(data_cfg['val_metadata'], sample_rate=data_cfg['sample_rate'], lossless_only=bool(args.opus_prob))
         _n = min(len(_val_ds), args.heldout_clips)
         _idx = sorted({round(i * (len(_val_ds) - 1) / max(_n - 1, 1)) for i in range(_n)})   # rozłożone po całej liście walidacyjnej
         _max = int(args.heldout_max_sec * data_cfg['sample_rate'])
@@ -1006,6 +1028,8 @@ def main():
             "mel": mel_transforms_loss,                                            # ta sama miara co strata Mel w treningu
             "logmel_full": get_mel_transforms(data_cfg, device, "logmel_fullband"),   # logarytmiczna, całe pasmo do 24 kHz
         }
+        if args.opus_prob:
+            heldout["opus"] = [decoder_input(w, opus=True, kbps=args.opus_kbps) for w in heldout["clips"]]
         logger.info(f"Ocena na odłożonych klipach co {args.heldout_every} kroków: {len(heldout['clips'])} klipów, "
                     f"{sum(c.shape[-1] for c in heldout['clips']) / data_cfg['sample_rate'] / 60:.1f} min")
     terms = ExtraTerms(tail_w=args.tail_consistency, hiband_w=args.hiband_w, floor_w=args.floor_w, floor_db=args.floor_db,
@@ -1137,13 +1161,18 @@ def main():
                 if step % (args.eval_every or train_cfg['save_interval']) == 0:
                     if args.eval_input:
                         evaluate(enc_ema, dec_ema, mel_transform_input, args.eval_input, os.path.join(ckpt_dir, "eval"), step, device,
-                                 data_cfg['sample_rate'], args.local_rank, keep_decoder_eval=args.encoder_only)
+                                 data_cfg['sample_rate'], args.local_rank, keep_decoder_eval=args.encoder_only,
+                                 opus_kbps=args.opus_kbps if args.opus_prob else None)
                         set_train_modes()   # evaluate() leaves BatchNorm in train mode
                 # przy --avg_every liczone po uśrednieniu wag, o ile --heldout_every jest wielokrotnością --avg_every
                 if heldout is not None and step % args.heldout_every == 0:
                     _t = time.time()
                     _rec = heldout_recon(_mod(enc_ema), _mod(dec_ema), mel_transform_input, heldout["mel"], heldout["clips"], device)
                     _full = heldout_recon(_mod(enc_ema), _mod(dec_ema), mel_transform_input, heldout["logmel_full"], heldout["clips"], device)
+                    if "opus" in heldout:
+                        paired = heldout_recon(_mod(enc_ema), _mod(dec_ema), mel_transform_input,
+                                               heldout["logmel_full"], heldout["clips"], device, heldout["opus"])
+                        writer.add_scalar("Loss/Heldout_Opus_do_oryginalu_LogMel_Full", paired, step)
                     set_train_modes()   # heldout_recon() leaves the models in eval mode
                     writer.add_scalar("Loss/Heldout_Recon", _rec, step)
                     writer.add_scalar("Loss/Heldout_LogMel_Full", _full, step)

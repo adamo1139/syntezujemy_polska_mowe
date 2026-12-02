@@ -1,4 +1,5 @@
 import csv
+import io
 import os
 import random
 
@@ -8,6 +9,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 
 from bluecodec.audio_utils import ensure_sr
+from training.data.audio_utils import codec_pcm16_mono
 
 AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg", ".m4a")
 
@@ -42,7 +44,7 @@ class TTSDataset(Dataset):
     `drop_list`: optional text file of audio paths (one per line) to leave out.
     """
 
-    def __init__(self, data_sources, sample_rate=44100, segment_size=None, end_crop_prob=0.0, drop_list=None):
+    def __init__(self, data_sources, sample_rate=44100, segment_size=None, end_crop_prob=0.0, drop_list=None, lossless_only=False):
         self.sample_rate = sample_rate
         self.segment_size = segment_size
         self.end_crop_prob = end_crop_prob
@@ -63,6 +65,10 @@ class TTSDataset(Dataset):
             n = len(self.files)
             self.files = [f for f in self.files if f not in drop]
             print(f"{drop_list}: dropped {n - len(self.files)} of {n} files")
+        if lossless_only:
+            total = len(self.files)
+            self.files = [f for f in self.files if f.lower().endswith((".wav", ".flac"))]
+            print(f"Pary Opus: {len(self.files)} WAV/FLAC z {total} wpisów")
         if not self.files:
             raise ValueError("no audio files found")
 
@@ -101,6 +107,34 @@ def collate_fn(batch):
     """Right-pad with zeros to the longest clip: [B, 1, T]."""
     n = max(w.shape[0] for w in batch)
     return torch.stack([F.pad(w, (0, n - w.shape[0])) for w in batch]).unsqueeze(1)
+
+
+def decoder_input(wav, opus=False, kbps=128):
+    """Mono 48 kHz. Ogg Opus preserves sample alignment via pre-skip and the final granule."""
+    if opus:
+        with io.BytesIO() as buf:
+            sf.write(buf, wav.contiguous().numpy(), 48000, format="OGG", subtype="OPUS",
+                     compression_level=(256 - kbps) / 250)
+            buf.seek(0)
+            samples, sr = sf.read(buf, dtype="float32")
+        if sr != 48000 or len(samples) != wav.numel():
+            raise ValueError(f"Opus round trip changed {wav.numel()} samples to {len(samples)} at {sr} Hz")
+        wav = torch.from_numpy(samples)
+    return codec_pcm16_mono(wav[:, None], 48000, 48000)
+
+
+def collate_opus(batch, *, probability, kbps, edge):
+    # Crop the targets once, then encode exactly their unpadded samples.
+    if edge:
+        targets, lengths = collate_fn_edge(batch)
+        slices = lengths.tolist()
+    else:
+        targets, lengths = collate_fn(batch), None
+        slices = [w.numel() for w in batch]
+    inputs = torch.zeros_like(targets)
+    for i, n in enumerate(slices):
+        inputs[i, 0, :n] = decoder_input(targets[i, 0, :n], random.random() < probability, kbps)
+    return {"input": inputs, "target": targets, "lengths": lengths}
 
 
 def _edge_length(wav_len, array_len, chunk):
