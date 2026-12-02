@@ -92,6 +92,11 @@ column with each row's words; without one, pass `--w_asr 0` as below. The defaul
 and preserves Polish diacritics on both sides. `train_grpo(cfg, asr=...)` takes any other `(wav, sr, target, lang) -> error rate` callable, e.g. a phone
 error rate against the IPA for a language without orthographic text.
 
+With `torchrun --standalone --nproc_per_node=8 -m training.rl.cli`, each GPU runs its own rollouts and scorer.
+Prompt and repeat counts are per rank. Gradients are averaged at every optimizer update and reward scales use
+scores from the whole iteration. Only rank zero writes logs and checkpoints. For 32 samples per iteration across
+eight GPUs use `--prompts_per_iter 1 --prompt_repeat 1 --G 4 --updates_per_iter 1`.
+
 Hard cases (Sec 2.5): `--hard_frac` of the prompts get a word repeated 3-5 times (lwr), 2-3 words repeated 2-3 times
 (smr) or the sentence said twice (gsr), at the same word positions in the IPA and the ASR text. Each rollout draws
 5-8 steps with a 2-step SDE window starting at step 1-3.

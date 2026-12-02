@@ -16,10 +16,12 @@ import queue
 import random
 import re
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from training.data.text_vocab import text_to_indices, wrap_lang_tags
 from training.rl import flow_grpo as fg
@@ -83,12 +85,29 @@ def _load_ae(ae_encoder, ae_decoder, path):
     return ae_decoder
 
 
+def sync_gradients(params):
+    """Average across ranks, preserving grad=None for parameters unused everywhere."""
+    present = torch.tensor([p.grad is not None for p in params], device=params[0].device, dtype=torch.int32)
+    dist.all_reduce(present, op=dist.ReduceOp.MAX)
+    active = [p for p, flag in zip(params, present.tolist()) if flag]
+    if not active:
+        return False
+    flat = torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).reshape(-1) for p in active])
+    dist.all_reduce(flat)
+    flat.div_(dist.get_world_size())
+    for p, segment in zip(active, flat.split([p.numel() for p in active])):
+        p.grad = segment.view_as(p)
+    return True
+
+
 def train_grpo(cfg, asr=None):
     """cfg: the CLI namespace (cli.py). asr: optional (wav, sr, target_text, lang) -> error rate in [0, 1];
     default Parakeet Ultra WER against the CSV's `asr_text_col` (one Parakeet runtime per scoring worker)."""
     from training.rl.rewards import DNSMOS, SpeakerSim, ParakeetASR
 
     dev = torch.device(cfg.device)
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    rank = dist.get_rank() if world > 1 else 0
     os.makedirs(cfg.out, exist_ok=True)
     torch.manual_seed(cfg.seed)
     full = json.load(open(cfg.config, encoding="utf-8"))
@@ -100,7 +119,7 @@ def train_grpo(cfg, asr=None):
     if dp is None:
         raise FileNotFoundError(f"duration predictor not loaded from {cfg.dp_ckpt}")
     ae_decoder = _load_ae(ae_encoder, ae_decoder, cfg.ae_checkpoint)
-    base = torch.load(cfg.ckpt, map_location="cpu", weights_only=False)
+    base = torch.load(cfg.ckpt, map_location="cpu", weights_only=False, mmap=zipfile.is_zipfile(cfg.ckpt))
     for mod, key in ((te, "text_encoder"), (ref_enc, "reference_encoder"), (vf, "vf_estimator")):
         mod.load_state_dict(base[key], strict=True)
     uncond = None
@@ -191,15 +210,18 @@ def train_grpo(cfg, asr=None):
         return wrap_lang_tags(ids, lang) if lang_tags else ids
 
     left = df["left_context"].fillna("").tolist() if "left_context" in df else [""] * len(df)
+    texts = df["text"].tolist()
+    langs = df["lang"].tolist()
     if cfg.text_only:
         numeric = re.compile(r"\d|\b[IVXLCDM]{2,}\b")
-        rows = [i for i in rows if not any(numeric.search(t) for t in (df["text"].iloc[i], targets[i], left[i]))]
-    prompts_pool = [(df["text"].iloc[i], targets[i], df["lang"].iloc[i], left[i]) for i in rows]
+        rows = [i for i in rows if not any(numeric.search(t) for t in (texts[i], targets[i], left[i]))]
+    prompts_pool = [(texts[i], targets[i], langs[i], left[i]) for i in rows]
     prompts_pool = [p for p in prompts_pool if len(to_ids(p[0], p[2])) <= cfg.max_tokens]
     if not prompts_pool or not refs:
         raise ValueError(f"{len(prompts_pool)} prompts within --max_tokens {cfg.max_tokens} and {len(refs)} 3-10 s "
                          "references")
     print(f"[grpo] {len(prompts_pool)} prompts, {len(refs)} references ({len(spks)} speakers), lang tags {lang_tags}")
+    del ds, df, texts, langs, targets, left, rows, by_spk
     rng = random.Random(cfg.seed + start)
 
     def pick_prompt():
@@ -275,9 +297,16 @@ def train_grpo(cfg, asr=None):
                 ema[k].copy_(v)
 
     gen = torch.Generator(device=dev).manual_seed(cfg.seed + start)
-    log = open(os.path.join(cfg.out, "grpo_log.jsonl"), "a", encoding="utf-8")
-    pool = ThreadPoolExecutor(max_workers=cfg.score_workers)  # groups are scored while the next ones roll out
+    log = open(os.path.join(cfg.out, "grpo_log.jsonl"), "a", encoding="utf-8") if rank == 0 else None
+    scoring_device = torch.device(cfg.score_device or cfg.device)
+    pool = ThreadPoolExecutor(max_workers=cfg.score_workers,
+                              initializer=torch.cuda.set_device if scoring_device.type == "cuda" else None,
+                              initargs=(scoring_device,) if scoring_device.type == "cuda" else ())
     for it in range(start, cfg.iters + 1):
+        if world > 1:
+            seed = cfg.seed + it * world + rank
+            rng.seed(seed)
+            gen.manual_seed(seed)
         t0 = time.time()
         prompts = [pr for pr in (pick_prompt() for _ in range(cfg.prompts_per_iter)) for _ in range(cfg.prompt_repeat)]
         rolls, futs = [], []
@@ -287,8 +316,13 @@ def train_grpo(cfg, asr=None):
             rolls.append(ro)
         scores = [f.result() for f in futs]
         err, sim, mos = (np.stack([s[j] for s in scores]) for j in range(3))
+        if world > 1:
+            local = torch.as_tensor(np.stack((err, sim, mos), axis=1), device=dev).contiguous()
+            gathered = local.new_empty((world * n_groups, 3, cfg.G))
+            dist.all_gather_into_tensor(gathered, local)
+            err, sim, mos = gathered.cpu().numpy().transpose(1, 0, 2)
         adv, _ = fg.advantages(sim, err, mos, cfg.w_sim, cfg.w_asr, cfg.w_mos)
-        batch = list(zip(prompts, rolls, adv))
+        batch = list(zip(prompts, rolls, adv[rank * n_groups:(rank + 1) * n_groups]))
         st = dict(loss=0.0, kl=0.0, clipfrac=0.0, ratio=0.0, n=0, skipped=0)
         gn = torch.zeros(())
         for chunk in (batch[i::ups] for i in range(ups)):     # later chunks are slightly off-policy
@@ -305,14 +339,21 @@ def train_grpo(cfg, asr=None):
                 for k in ("loss", "kl", "clipfrac", "ratio"):
                     st[k] += s[k]
             st["n"] += used
-            if used:                                           # no step when every group of the chunk was discarded
+            step_required = sync_gradients(params) if world > 1 else used > 0
+            if step_required:
                 gn = torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
                 opt.step()
                 if ema is not None:
                     ema_update()
             sched.step()
+        if world > 1:
+            metrics = torch.tensor(list(st.values()), dtype=torch.float64, device=dev)
+            dist.all_reduce(metrics)
+            st.update(zip(st, metrics.tolist()))
+        if rank != 0:
+            continue
         n = max(1, st["n"])
-        rec = dict(it=it, sec=round(time.time() - t0, 1), err=float(err.mean()), sim=float(sim.mean()), mos=float(mos.mean()),
+        rec = dict(it=it, world_size=world, groups=n_groups * world, sec=round(time.time() - t0, 1), err=float(err.mean()), sim=float(sim.mean()), mos=float(mos.mean()),
                    loss=st["loss"] / n, kl=st["kl"] / n, clipfrac=st["clipfrac"] / n, ratio=st["ratio"] / n,
                    grad_norm=float(gn), lr=opt.param_groups[0]["lr"], skipped=st["skipped"],
                    kinds=[p["kind"] for p in prompts], n_steps=[r["n_steps"] for r in rolls])
@@ -324,4 +365,5 @@ def train_grpo(cfg, asr=None):
         if it % cfg.save_every == 0 or it == cfg.iters:
             save(it)
     pool.shutdown()
-    log.close()
+    if log is not None:
+        log.close()

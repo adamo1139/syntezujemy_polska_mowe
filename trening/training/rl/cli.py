@@ -1,4 +1,7 @@
 import argparse
+import os
+
+import torch.distributed as dist
 
 import torch
 
@@ -57,7 +60,21 @@ def main():
     p.add_argument("--ref_max_frames", type=int, default=144, help="reference crop in latent frames")
     p.add_argument("--dp_ref_max_frames", type=int, default=None, help="duration predictor's crop (default: --ref_max_frames)")
     p.add_argument("--save_every", type=int, default=250)
-    train_grpo(p.parse_args())
+    args = p.parse_args()
+    if int(os.environ.get("WORLD_SIZE", "1")) == 1:
+        train_grpo(args)
+        return
+    if torch.device(args.device).type == "cuda":
+        local_rank = int(os.environ["LOCAL_RANK"])
+        torch.cuda.set_device(local_rank)
+        args.device = f"cuda:{local_rank}"
+        if args.score_device and torch.device(args.score_device).type == "cuda":
+            args.score_device = args.device
+    dist.init_process_group("nccl" if torch.device(args.device).type == "cuda" else "gloo")
+    try:
+        train_grpo(args)
+    finally:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
