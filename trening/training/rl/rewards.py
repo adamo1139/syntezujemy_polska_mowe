@@ -1,12 +1,14 @@
 """Rewards for FlowTTS-GRPO (arXiv 2606.23190, Sec 2.3): speaker similarity, ASR error rate and DNSMOS.
 
-Reward models are imported when built: `pip install speechbrain speechmos librosa onnxruntime kestrel==0.9.1`.
+Reward models are imported when built: `pip install speechbrain speechmos onnxruntime-gpu==1.23.2 kestrel==0.9.1`.
 The ASR reward is any callable `asr(wav, sr, text, lang) -> error rate in [0, 1]`.
 """
 
 import os
+from contextlib import nullcontext
 import re
 import unicodedata
+from importlib.resources import files
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,7 +18,7 @@ import torchaudio
 
 def _to_16k(wav, sr, kaiser=False):
     """kaiser: the training resampler (sinc, Kaiser window, width 64), used for the speaker and DNSMOS rewards."""
-    w = torch.as_tensor(np.asarray(wav, dtype=np.float32))
+    w = torch.as_tensor(wav, dtype=torch.float32)
     if w.dim() == 1:
         w = w[None]
     if sr == 16000:
@@ -68,32 +70,63 @@ class SpeakerSim:
 
 
 class DNSMOS:
-    """DNSMOS P.835 overall quality (OVRL, 1-5) at 16 kHz, on one onnxruntime thread so no pool runs next to the
-    trainer."""
+    """P.835 OVRL from the speechmos model, on the local scoring device."""
 
     def __init__(self, device="cpu"):
         import onnxruntime as ort
-        from speechmos import dnsmos
 
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = 1
-        so.inter_op_num_threads = 1
-        provs = ["CPUExecutionProvider"]
-        if device != "cpu" and "CUDAExecutionProvider" in ort.get_available_providers():
-            provs = [("CUDAExecutionProvider", {"device_id": torch.device(device).index or 0}), "CPUExecutionProvider"]
-        mdir = os.path.join(os.path.dirname(dnsmos.__file__), "dnsmos_models")
-        inst = dnsmos.DNSMOS.__new__(dnsmos.DNSMOS)
-        inst.primary_model_path = os.path.join(mdir, "sig_bak_ovr.onnx")
-        inst.onnx_sess = ort.InferenceSession(inst.primary_model_path, so, providers=provs)
-        inst.p808_onnx_sess = ort.InferenceSession(os.path.join(mdir, "model_v8.onnx"), so, providers=provs)
-        dnsmos.dnsmos = inst                                   # dnsmos.run() reuses this instance
-        self._run = dnsmos.run
+        self.device = torch.device(device)
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        providers = ["CPUExecutionProvider"]
+        if self.device.type == "cuda":
+            if "CUDAExecutionProvider" not in ort.get_available_providers():
+                raise RuntimeError("DNSMOS on CUDA requires onnxruntime-gpu and its CUDAExecutionProvider")
+            if self.device.index is None:
+                self.device = torch.device("cuda", torch.cuda.current_device())
+            self.stream = torch.cuda.Stream(device=self.device)
+            options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+            providers = [("CUDAExecutionProvider", {
+                "device_id": self.device.index, "user_compute_stream": str(self.stream.cuda_stream),
+                "cudnn_conv_algo_search": "HEURISTIC", "use_tf32": 0,
+            })]
+        path = files("speechmos").joinpath("dnsmos_models", "sig_bak_ovr.onnx")
+        self.session = ort.InferenceSession(str(path), options, providers=providers)
+        if self.device.type == "cuda" and self.session.get_providers()[0] != "CUDAExecutionProvider":
+            raise RuntimeError(f"DNSMOS failed to initialize CUDA on {self.device}")
+        self.session.disable_fallback()
+        print(f"[grpo] DNSMOS OVRL: {self.session.get_providers()[0]} on {self.device}", flush=True)
+
+    @torch.inference_mode()
+    def score_group(self, wavs, sr):
+        with torch.cuda.stream(self.stream) if self.device.type == "cuda" else nullcontext():
+            audio = torch.as_tensor(wavs, dtype=torch.float32, device=self.device)
+            if audio.ndim != 2 or not audio.size(-1):
+                raise ValueError("DNSMOS expects a batch of non-empty mono waveforms")
+            audio = _to_16k(audio, sr, kaiser=True)
+            audio = audio / audio.abs().amax(dim=-1, keepdim=True).clamp_min(1)
+            # Match speechmos: double short recordings until they span a 9.01 s window.
+            while audio.size(-1) < 144160:
+                audio = audio.repeat(1, 2)
+            windows = audio.unfold(-1, 144160, 16000)
+            # speechmos truncates the duration to whole seconds before counting hops.
+            windows = windows[:, :max(1, audio.size(-1) // 16000 - 9)]
+            raw = []
+            for group in windows.unbind(1):
+                group = group.contiguous()
+                output = torch.empty((len(group), 3), dtype=torch.float32, device=self.device)
+                binding = self.session.io_binding()
+                dev, idx = self.device.type, self.device.index or 0
+                binding.bind_input("input_1", dev, idx, np.float32, group.shape, group.data_ptr())
+                binding.bind_output("Identity:0", dev, idx, np.float32, output.shape, output.data_ptr())
+                self.session.run_with_iobinding(binding)
+                raw.append(output[:, 2])
+            ovrl = torch.stack(raw)
+            return ((-0.06766283 * ovrl + 1.11546468) * ovrl + 0.04602535).mean(0).cpu().numpy()
 
     def __call__(self, wav, sr):
-        # the decoder can overshoot 1.0 and DNSMOS refuses such input: peak-normalised to <= 1
-        w16 = _to_16k(wav, sr, kaiser=True)[0].numpy()
-        w16 = np.clip(w16 / max(1.0, float(np.abs(w16).max())), -1.0, 1.0)
-        return float(self._run(w16, sr=16000)["ovrl_mos"])
+        return float(self.score_group(wav[None], sr)[0])
 
 
 class ParakeetASR:

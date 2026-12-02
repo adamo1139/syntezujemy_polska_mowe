@@ -86,13 +86,14 @@ uv run python -m training.t2l.cli \
 
 FlowTTS-GRPO post-training of the T2L vector field (arXiv 2606.23190), rewarding speaker similarity, Parakeet Ultra WER and
 DNSMOS. Only the vector field trains, so exported voices stay valid. Extra dependencies:
-`uv pip install speechbrain speechmos librosa onnxruntime kestrel==0.9.1`. The WER reward (`--w_asr`) needs a `transcript`
+`uv pip install speechbrain speechmos onnxruntime-gpu==1.23.2 kestrel==0.9.1`. The WER reward (`--w_asr`) needs a `transcript`
 column with each row's words; without one, pass `--w_asr 0` as below. The default ASR model is `moondream/parakeet-ultra` (or pass its local snapshot directory to
 `--asr_model`). Each scoring worker transcribes a group at 16 kHz. WER tokenization ignores case and punctuation
 and preserves Polish diacritics on both sides. `train_grpo(cfg, asr=...)` takes any other `(wav, sr, target, lang) -> error rate` callable, e.g. a phone
 error rate against the IPA for a language without orthographic text.
 
 With `torchrun --standalone --nproc_per_node=8 -m training.rl.cli`, each GPU runs its own rollouts and scorer.
+DNSMOS evaluates the P.835 OVRL model on the local scoring GPU. Install the GPU ORT wheel in place of the CPU wheel.
 Prompt and repeat counts are per rank. Gradients are averaged at every optimizer update and reward scales use
 scores from the whole iteration. Only rank zero writes logs and checkpoints. For 32 samples per iteration across
 eight GPUs use `--prompts_per_iter 1 --prompt_repeat 1 --G 4 --updates_per_iter 1`.

@@ -271,7 +271,7 @@ def train_grpo(cfg, asr=None):
         finally:
             asrs.put(a)
         sim = sim_fn(wav, sr, pr["ref"]["ecapa"])
-        mos = np.array([mos_fn(w, sr) for w in wav]) if mos_fn else np.zeros(len(wav))
+        mos = mos_fn.score_group(wav, sr) if mos_fn else np.zeros(len(wav))
         return err, sim, mos
 
     def save(it):
