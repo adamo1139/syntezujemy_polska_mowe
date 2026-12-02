@@ -39,7 +39,9 @@ def main():
     p.add_argument("--rollout_cfg", type=float, default=1.0,
                    help="guidance scale of the rollouts and the update (1 = no CFG, as the paper)")
     # optimisation
-    p.add_argument("--lr", type=float, default=1e-5, help="linearly decayed to 0 over the run")
+    p.add_argument("--lr", type=float, default=1e-5, help="initial learning rate")
+    p.add_argument("--lr_schedule", choices=("linear", "constant"),
+                   help="default: linear for new training, saved schedule on resume")
     p.add_argument("--clip", type=float, default=1e-4)
     p.add_argument("--adv_clip", type=float, default=5.0, help="advantages clipped to +-adv_clip")
     p.add_argument("--beta", type=float, default=0.04, help="KL weight")

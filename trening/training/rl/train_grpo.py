@@ -200,7 +200,9 @@ def train_grpo(cfg, asr=None):
     n_groups = cfg.prompts_per_iter * cfg.prompt_repeat
     ups = max(1, min(cfg.updates_per_iter, n_groups))
     total = cfg.iters * ups
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: max(0.0, 1.0 - s / total))   # linear decay to 0
+    lr_schedule = getattr(cfg, "lr_schedule", None)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: 1.0 if lr_schedule == "constant" else max(0.0, 1.0 - s / total))
     ema = {k: v.detach().clone() for k, v in vf.state_dict().items()} if cfg.ema > 0 else None
     start = 1
     if cfg.resume:
@@ -210,12 +212,19 @@ def train_grpo(cfg, asr=None):
             raise ValueError(f"{cfg.resume}: saved iteration {rs['iter']}, requested {expected}")
         vf.load_state_dict(rs["vf"])
         opt.load_state_dict(rs["opt"])
+        lr_schedule = lr_schedule or rs.get("lr_schedule", "linear")
         sched.load_state_dict(rs["sched"])
+        if lr_schedule == "constant":
+            for group in opt.param_groups:
+                group["initial_lr"] = group["lr"] = cfg.lr
+            sched.base_lrs = [cfg.lr] * len(opt.param_groups)
         if ema is not None and rs.get("ema"):
             ema = {k: v.to(dev) for k, v in rs["ema"].items()}
         start = rs["iter"] + 1
         print(f"[grpo] resumed {cfg.resume} at iteration {rs['iter']}")
         del rs
+
+    cfg.lr_schedule = lr_schedule or "linear"
 
     # ---- prompts and references from the dataset CSV, through the T2L dataset's text pipeline
     ds = Text2LatentDataset(cfg.data, sample_rate=sr, hop_length=hop,
@@ -345,7 +354,7 @@ def train_grpo(cfg, asr=None):
         path = os.path.join(cfg.out, f"ckpt_step_{ck['global_step']}.pt")
         torch.save(ck, path)
         state_path = os.path.join(cfg.out, "train_state.pt")
-        torch.save(dict(vf=vf.state_dict(), ema=ema, opt=opt.state_dict(), sched=sched.state_dict(), iter=it),
+        torch.save(dict(vf=vf.state_dict(), ema=ema, opt=opt.state_dict(), sched=sched.state_dict(), lr_schedule=cfg.lr_schedule, iter=it),
                    state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
         print(f"[grpo] saved {path}")
