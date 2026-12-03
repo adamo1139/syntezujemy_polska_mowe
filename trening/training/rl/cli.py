@@ -29,6 +29,7 @@ def main():
     p.add_argument("--prompts_per_iter", type=int, default=16)
     p.add_argument("--prompt_repeat", type=int, default=4, help="groups per prompt (16 prompts x 4 x G 8 = 512 samples)")
     p.add_argument("--G", type=int, default=8, help="samples per prompt (the GRPO group)")
+    p.add_argument("--ranks_per_prompt", type=int, default=1, help="split each group of G samples across this many ranks")
     p.add_argument("--updates_per_iter", type=int, default=8, help="optimizer steps per iteration")
     p.add_argument("--steps_min", type=int, default=5)
     p.add_argument("--steps_max", type=int, default=8)

@@ -164,6 +164,10 @@ def train_grpo(cfg, asr=None):
     dev = torch.device(cfg.device)
     world = dist.get_world_size() if dist.is_initialized() else 1
     rank = dist.get_rank() if world > 1 else 0
+    ranks_per_prompt = getattr(cfg, "ranks_per_prompt", 1)
+    if ranks_per_prompt < 1 or world % ranks_per_prompt or cfg.G < 1 or cfg.G % ranks_per_prompt:
+        raise ValueError("--ranks_per_prompt must divide both world size and --G")
+    local_g = cfg.G // ranks_per_prompt
     os.makedirs(cfg.out, exist_ok=True)
     torch.manual_seed(cfg.seed)
     full = json.load(open(cfg.config, encoding="utf-8"))
@@ -323,11 +327,11 @@ def train_grpo(cfg, asr=None):
         h = te(ids, ref["style_ttl"], text_mask=tmask, context=ctx)
         h_ref = te_ref(ids, ref["style_ttl"], text_mask=tmask, context=ctx)
         n_steps, window = fg.sample_window(rng, cfg.steps_min, cfg.steps_max, cfg.smin_lo, cfg.smin_hi, cfg.sde_steps)
-        x, traj = fg.rollout(vf, h, ref["style_ttl"], lmask, tmask, cfg.G, ld * ccf, n_steps, window, cfg.noise_level, gen,
+        x, traj = fg.rollout(vf, h, ref["style_ttl"], lmask, tmask, local_g, ld * ccf, n_steps, window, cfg.noise_level, gen,
                              cfg.rollout_cfg, uncond)
         z = decompress_latents((x / ns) * std + mean, factor=ccf, target_channels=ld)
-        wav = torch.cat([ae_decoder(z[i:i + cfg.decode_bs]).reshape(min(cfg.decode_bs, cfg.G - i), -1)
-                         for i in range(0, cfg.G, cfg.decode_bs)]).float().cpu().numpy()   # the whole decoded chunk
+        wav = torch.cat([ae_decoder(z[i:i + cfg.decode_bs]).reshape(min(cfg.decode_bs, local_g - i), -1)
+                         for i in range(0, local_g, cfg.decode_bs)]).float().cpu().numpy()   # the whole decoded chunk
         return dict(h=h, h_ref=h_ref, tmask=tmask, lmask=lmask, traj=traj, wav=wav, n_steps=n_steps)
 
     def score(pr, wav):
@@ -379,7 +383,7 @@ def train_grpo(cfg, asr=None):
     for it in range(start, cfg.iters + 1):
         if world > 1:
             seed = cfg.seed + it * world + rank
-            rng.seed(seed)
+            rng.seed(seed - rank % ranks_per_prompt)  # shared prompt, reference and SDE window
             gen.manual_seed(seed)
         t0 = time.time()
         prompts = [pr for pr in (pick_prompt() for _ in range(cfg.prompts_per_iter)) for _ in range(cfg.prompt_repeat)]
@@ -395,17 +399,23 @@ def train_grpo(cfg, asr=None):
             gathered = local.new_empty((world * n_groups, *local.shape[1:]))
             dist.all_gather_into_tensor(gathered, local)
             local_scores = gathered.cpu().numpy()
-        wer, cer, sim, mos = local_scores.transpose(1, 0, 2)
+        # Gather order: rank, prompt, metric, local sample. Group sibling ranks by prompt.
+        teams = world // ranks_per_prompt
+        scores_by_team = local_scores.reshape(teams, ranks_per_prompt, n_groups, 4, local_g)
+        wer, cer, sim, mos = scores_by_team.transpose(3, 0, 2, 1, 4).reshape(4, teams * n_groups, cfg.G)
         err = cer if asr_metric == "cer" else wer
         adv, _ = fg.advantages(sim, err, mos, cfg.w_sim, cfg.w_asr, cfg.w_mos)
-        batch = list(zip(prompts, rolls, adv[rank * n_groups:(rank + 1) * n_groups]))
+        team, member = divmod(rank, ranks_per_prompt)
+        team_adv = adv.reshape(teams, n_groups, cfg.G)[team]
+        rank_adv = team_adv[:, member * local_g:(member + 1) * local_g]
+        batch = list(zip(prompts, rolls, rank_adv, np.all(np.isclose(team_adv, 0), axis=1)))
         st = dict(loss=0.0, kl=0.0, clipfrac=0.0, ratio=0.0, n=0, skipped=0)
         gn = torch.zeros(())
         for chunk in (batch[i::ups] for i in range(ups)):     # later chunks are slightly off-policy
             opt.zero_grad(set_to_none=True)
             used = 0
-            for pr, ro, a in chunk:
-                if np.allclose(a, 0):                          # zero-std group: discarded
+            for pr, ro, a, skip in chunk:
+                if skip:                          # zero-std group: discarded
                     st["skipped"] += 1
                     continue
                 s = fg.ppo_backward(vf, vf_ref, ro["h"], pr["ref"]["style_ttl"], ro["lmask"], ro["tmask"], ro["traj"],
@@ -429,9 +439,9 @@ def train_grpo(cfg, asr=None):
         if rank != 0:
             continue
         n = max(1, st["n"])
-        rec = dict(it=it, world_size=world, groups=n_groups * world, sec=round(time.time() - t0, 1), err=float(err.mean()), sim=float(sim.mean()),
+        rec = dict(it=it, world_size=world, groups=n_groups * teams, sec=round(time.time() - t0, 1), err=float(err.mean()), sim=float(sim.mean()),
                    loss=st["loss"] / n, kl=st["kl"] / n, clipfrac=st["clipfrac"] / n, ratio=st["ratio"] / n,
-                   grad_norm=float(gn), lr=opt.param_groups[0]["lr"], skipped=st["skipped"],
+                   grad_norm=float(gn), lr=opt.param_groups[0]["lr"], skipped=st["skipped"] / ranks_per_prompt,
                    kinds=[p["kind"] for p in prompts], n_steps=[r["n_steps"] for r in rolls])
         if mos_fn is not None:
             rec["mos"] = float(mos.mean())
