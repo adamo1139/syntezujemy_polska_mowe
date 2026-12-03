@@ -349,7 +349,7 @@ def train_grpo(cfg, asr=None):
         mos = mos_fn.score_group(wav, sr) if mos_fn else np.zeros(len(wav))
         return wer, cer, sim, mos
 
-    def save(it):
+    def save_checkpoint(it):
         sd = {k: v.detach().cpu().clone() for k, v in (ema or vf.state_dict()).items()}
         ck = {k: v for k, v in base.items() if k not in ("optimizer", "scheduler")}
         ck["vf_estimator"] = sd
@@ -358,12 +358,16 @@ def train_grpo(cfg, asr=None):
         ck["global_step"] = int(base.get("global_step", 0)) + it
         ck["grpo"] = dict(iter=it, base_step=int(base.get("global_step", 0)), ema=cfg.ema, config=vars(cfg))
         path = os.path.join(cfg.out, f"ckpt_step_{ck['global_step']}.pt")
-        torch.save(ck, path)
+        torch.save(ck, path + ".tmp")
+        os.replace(path + ".tmp", path)
+        print(f"[grpo] saved {path}")
+
+    def save_state(it):
         state_path = os.path.join(cfg.out, "train_state.pt")
         torch.save(dict(vf=vf.state_dict(), ema=ema, opt=opt.state_dict(), sched=sched.state_dict(), lr_schedule=cfg.lr_schedule, iter=it),
                    state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
-        print(f"[grpo] saved {path}")
+        print(f"[grpo] saved {state_path} (iteration {it})")
 
     @torch.no_grad()
     def ema_update():
@@ -380,6 +384,7 @@ def train_grpo(cfg, asr=None):
     pool = ThreadPoolExecutor(max_workers=cfg.score_workers,
                               initializer=torch.cuda.set_device if scoring_device.type == "cuda" else None,
                               initargs=(scoring_device,) if scoring_device.type == "cuda" else ())
+    save_state_every = getattr(cfg, "save_state_every", None) or cfg.save_every
     for it in range(start, cfg.iters + 1):
         if world > 1:
             seed = cfg.seed + it * world + rank
@@ -462,7 +467,9 @@ def train_grpo(cfg, asr=None):
               f"kl {rec['kl']:.2e} ratio {rec['ratio']:.5f} clip {rec['clipfrac']:.2f} gn {rec['grad_norm']:.2e} "
               f"lr {rec['lr']:.2e} skip {rec['skipped']} {rec['sec']} s", flush=True)
         if it % cfg.save_every == 0 or it == cfg.iters:
-            save(it)
+            save_checkpoint(it)
+        if it % save_state_every == 0 or it == cfg.iters:
+            save_state(it)
     pool.shutdown()
     if log is not None:
         log.close()

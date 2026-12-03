@@ -67,8 +67,11 @@ def main():
     p.add_argument("--ref_pool_per_spk", type=int, default=2)
     p.add_argument("--ref_max_frames", type=int, default=144, help="reference crop in latent frames")
     p.add_argument("--dp_ref_max_frames", type=int, default=None, help="duration predictor's crop (default: --ref_max_frames)")
-    p.add_argument("--save_every", type=int, default=250)
+    p.add_argument("--save_every", type=int, default=250, help="iterations between retained inference checkpoints")
+    p.add_argument("--save_state_every", type=int, help="iterations between rolling resume saves (defaults to --save_every)")
     args = p.parse_args()
+    if args.save_every < 1 or (args.save_state_every is not None and args.save_state_every < 1):
+        p.error("checkpoint intervals must be positive")
     if args.resume_iter is not None and not args.resume:
         p.error("--resume_iter requires --resume")
     if int(os.environ.get("WORLD_SIZE", "1")) == 1:
