@@ -247,7 +247,7 @@ def train_grpo(cfg, asr=None):
             asrs.put(asr)
     targets = df[cfg.asr_text_col].fillna("").astype(str).str.strip().tolist() if cfg.asr_text_col in df.columns \
         else df["text"].tolist()
-    sim_fn = SpeakerSim(cfg.score_device or cfg.device)
+    sim_fn = SpeakerSim(cfg.score_device or cfg.device) if cfg.w_sim else None
     mos_fn = DNSMOS(cfg.score_device or cfg.device) if cfg.w_mos > 0 else None
     rng = random.Random(cfg.seed)                             # the reference pool and hard cases: fixed by the seed
     by_spk = {}
@@ -272,7 +272,7 @@ def train_grpo(cfg, asr=None):
                 z_dp, dp_mask = build_reference_only(z, z_len, dev, cfg.dp_ref_max_frames or cfg.ref_max_frames)
                 s_dp = dp.ref_encoder(z_dp, mask=dp_mask).reshape(1, dp.ref_encoder.num_queries, dp.ref_encoder.query_dim)
                 refs.append(dict(row=i, style_ttl=ref_enc(z_ref, mask=ref_mask), style_dp=s_dp,
-                                 ecapa=sim_fn.embed(wav.numpy(), sr)[0]))
+                                 ecapa=sim_fn.embed(wav.numpy(), sr)[0] if sim_fn is not None else None))
                 n += 1
     ref_rows = {r["row"] for r in refs}
     rows = [i for i in range(len(df)) if i not in ref_rows]   # a reference clip is never also a prompt
@@ -368,7 +368,7 @@ def train_grpo(cfg, asr=None):
         sim = np.concatenate([
             sim_fn(wav[offset:offset + 8], sr, pr["ref"]["ecapa"])
             for offset in range(0, len(wav), 8)
-        ])
+        ]) if sim_fn is not None else np.zeros(len(wav))
         mos = mos_fn.score_group(wav, sr) if mos_fn else np.zeros(len(wav))
         return wer, cer, sim, mos
 
@@ -467,10 +467,12 @@ def train_grpo(cfg, asr=None):
         if rank != 0:
             continue
         n = max(1, st["n"])
-        rec = dict(it=it, world_size=world, groups=n_groups * teams, sec=round(time.time() - t0, 1), err=float(err.mean()), sim=float(sim.mean()),
+        rec = dict(it=it, world_size=world, groups=n_groups * teams, sec=round(time.time() - t0, 1), err=float(err.mean()),
                    loss=st["loss"] / n, kl=st["kl"] / n, clipfrac=st["clipfrac"] / n, ratio=st["ratio"] / n,
                    grad_norm=float(gn), lr=opt.param_groups[0]["lr"], skipped=st["skipped"] / ranks_per_prompt,
                    kinds=[p["kind"] for p in prompts], n_steps=[r["n_steps"] for r in rolls])
+        if sim_fn is not None:
+            rec["sim"] = float(sim.mean())
         if mos_fn is not None:
             rec["mos"] = float(mos.mean())
         if report_asr_metrics:
@@ -485,8 +487,9 @@ def train_grpo(cfg, asr=None):
         log.flush()
         if run is not None:
             log_iteration(run, rec)
+        sim_status = f" sim {rec['sim']:.4f}" if sim_fn is not None else ""
         mos_status = f" mos {rec['mos']:.2f}" if mos_fn is not None else ""
-        print(f"[grpo] it {it}: err {rec['err']:.4f} sim {rec['sim']:.4f}{mos_status} loss {rec['loss']:+.2e} "
+        print(f"[grpo] it {it}: err {rec['err']:.4f}{sim_status}{mos_status} loss {rec['loss']:+.2e} "
               f"kl {rec['kl']:.2e} ratio {rec['ratio']:.5f} clip {rec['clipfrac']:.2f} gn {rec['grad_norm']:.2e} "
               f"lr {rec['lr']:.2e} skip {rec['skipped']} {rec['sec']} s", flush=True)
         if it % cfg.save_every == 0 or it == cfg.iters:
