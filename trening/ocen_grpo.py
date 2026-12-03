@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--asr-model", default="moondream/parakeet-ultra")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--cfg", type=float, default=1.5)
     args = parser.parse_args()
     from mikolai import MikolAI
 
@@ -44,7 +45,7 @@ def main():
             model = MikolAI.from_pretrained(checkpoint, device=args.device)
             model_scores = []
             for n, (row, text) in enumerate(texts, 1):
-                audio = model.synteza(text, cfg=1.5, kroki=16, ziarno=args.seed)
+                audio = model.synteza(text, cfg=args.cfg, kroki=16, ziarno=args.seed)
                 wer, cer = asr.score_group_metrics(audio[None], model.sample_rate, text)
                 model_scores.append((float(cer[0]), float(wer[0])))
                 writer.writerow([label, row, text, args.seed, cer[0], wer[0]])
