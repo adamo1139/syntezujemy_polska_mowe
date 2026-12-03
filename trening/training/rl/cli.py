@@ -49,6 +49,7 @@ def main():
     p.add_argument("--grad_clip", type=float, default=1.0)
     p.add_argument("--ema", type=float, default=0.99, help="EMA of the VF weights saved in ckpt_step_*.pt; 0 = off")
     p.add_argument("--micro_batch", type=int, default=4, help="samples per backward (memory only)")
+    p.add_argument("--rollout_bs", type=int, help="maximum samples per sampler call")
     p.add_argument("--decode_bs", type=int, default=2, help="latents per AE decode (memory only)")
     # rewards (Sec 2.3, Eq. 12)
     p.add_argument("--w_sim", type=float, default=1.0)
@@ -72,6 +73,8 @@ def main():
     args = p.parse_args()
     if args.save_every < 1 or (args.save_state_every is not None and args.save_state_every < 1):
         p.error("checkpoint intervals must be positive")
+    if args.rollout_bs is not None and args.rollout_bs < 1:
+        p.error("--rollout_bs must be positive")
     if args.resume_iter is not None and not args.resume:
         p.error("--resume_iter requires --resume")
     if int(os.environ.get("WORLD_SIZE", "1")) == 1:

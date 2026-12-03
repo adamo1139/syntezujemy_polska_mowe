@@ -327,11 +327,26 @@ def train_grpo(cfg, asr=None):
         h = te(ids, ref["style_ttl"], text_mask=tmask, context=ctx)
         h_ref = te_ref(ids, ref["style_ttl"], text_mask=tmask, context=ctx)
         n_steps, window = fg.sample_window(rng, cfg.steps_min, cfg.steps_max, cfg.smin_lo, cfg.smin_hi, cfg.sde_steps)
-        x, traj = fg.rollout(vf, h, ref["style_ttl"], lmask, tmask, local_g, ld * ccf, n_steps, window, cfg.noise_level, gen,
-                             cfg.rollout_cfg, uncond)
-        z = decompress_latents((x / ns) * std + mean, factor=ccf, target_channels=ld)
-        wav = torch.cat([ae_decoder(z[i:i + cfg.decode_bs]).reshape(min(cfg.decode_bs, local_g - i), -1)
-                         for i in range(0, local_g, cfg.decode_bs)]).float().cpu().numpy()   # the whole decoded chunk
+        rollout_bs = getattr(cfg, "rollout_bs", None) or local_g
+        waves, trajectories = [], []
+        for offset in range(0, local_g, rollout_bs):
+            size = min(rollout_bs, local_g - offset)
+            x, traj = fg.rollout(vf, h, ref["style_ttl"], lmask, tmask, size, ld * ccf,
+                                 n_steps, window, cfg.noise_level, gen, cfg.rollout_cfg, uncond)
+            trajectories.append(traj)
+            for batch in x.split(cfg.decode_bs):
+                z = decompress_latents((batch / ns) * std + mean, factor=ccf, target_channels=ld)
+                waves.append(ae_decoder(z).reshape(len(batch), -1).float().cpu().numpy())
+        wav = np.concatenate(waves) if len(waves) > 1 else waves[0]
+        traj = trajectories[0]
+        if len(trajectories) > 1:
+            traj = [
+                dict(k=step[0]["k"], dt=step[0]["dt"], **{
+                    key: torch.cat([part[key] for part in step])
+                    for key in ("x", "x_next", "logp")
+                })
+                for step in zip(*trajectories)
+            ]
         return dict(h=h, h_ref=h_ref, tmask=tmask, lmask=lmask, traj=traj, wav=wav, n_steps=n_steps)
 
     def score(pr, wav):
