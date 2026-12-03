@@ -364,7 +364,11 @@ def train_grpo(cfg, asr=None):
                 wer = cer = np.array([a(w, sr, pr["target"], pr["lang"]) for w in wav])
         finally:
             asrs.put(a)
-        sim = sim_fn(wav, sr, pr["ref"]["ecapa"])
+        # ECAPA scores the whole group, but its activation memory scales with batch size.
+        sim = np.concatenate([
+            sim_fn(wav[offset:offset + 8], sr, pr["ref"]["ecapa"])
+            for offset in range(0, len(wav), 8)
+        ])
         mos = mos_fn.score_group(wav, sr) if mos_fn else np.zeros(len(wav))
         return wer, cer, sim, mos
 
