@@ -230,6 +230,8 @@ def train_grpo(cfg, asr=None):
     ds = Text2LatentDataset(cfg.data, sample_rate=sr, hop_length=hop,
                             affricate_ligatures=bool(full.get("affricate_ligatures", False)))
     df = ds.df
+    asr_metric = getattr(cfg, "asr_metric", "wer")
+    report_asr_metrics = asr is None and cfg.w_asr > 0
     asrs = queue.Queue()                                       # one ASR model per scoring worker
     if asr is None and cfg.w_asr > 0:
         if cfg.asr_text_col not in df.columns:
@@ -332,16 +334,16 @@ def train_grpo(cfg, asr=None):
         a = asrs.get()                                         # this worker's own ASR model
         try:
             if cfg.w_asr <= 0:
-                err = np.zeros(len(wav))
+                wer = cer = np.zeros(len(wav))
             elif isinstance(a, ParakeetASR):
-                err = a.score_group(wav, sr, pr["target"])
+                wer, cer = a.score_group_metrics(wav, sr, pr["target"])
             else:
-                err = np.array([a(w, sr, pr["target"], pr["lang"]) for w in wav])
+                wer = cer = np.array([a(w, sr, pr["target"], pr["lang"]) for w in wav])
         finally:
             asrs.put(a)
         sim = sim_fn(wav, sr, pr["ref"]["ecapa"])
         mos = mos_fn.score_group(wav, sr) if mos_fn else np.zeros(len(wav))
-        return err, sim, mos
+        return wer, cer, sim, mos
 
     def save(it):
         sd = {k: v.detach().cpu().clone() for k, v in (ema or vf.state_dict()).items()}
@@ -387,12 +389,14 @@ def train_grpo(cfg, asr=None):
             futs.append(pool.submit(score, pr, ro.pop("wav")))
             rolls.append(ro)
         scores = [f.result() for f in futs]
-        err, sim, mos = (np.stack([s[j] for s in scores]) for j in range(3))
+        local_scores = np.stack(scores)  # [groups, metrics, samples]
         if world > 1:
-            local = torch.as_tensor(np.stack((err, sim, mos), axis=1), device=dev).contiguous()
-            gathered = local.new_empty((world * n_groups, 3, cfg.G))
+            local = torch.as_tensor(local_scores, device=dev).contiguous()
+            gathered = local.new_empty((world * n_groups, *local.shape[1:]))
             dist.all_gather_into_tensor(gathered, local)
-            err, sim, mos = gathered.cpu().numpy().transpose(1, 0, 2)
+            local_scores = gathered.cpu().numpy()
+        wer, cer, sim, mos = local_scores.transpose(1, 0, 2)
+        err = cer if asr_metric == "cer" else wer
         adv, _ = fg.advantages(sim, err, mos, cfg.w_sim, cfg.w_asr, cfg.w_mos)
         batch = list(zip(prompts, rolls, adv[rank * n_groups:(rank + 1) * n_groups]))
         st = dict(loss=0.0, kl=0.0, clipfrac=0.0, ratio=0.0, n=0, skipped=0)
@@ -425,15 +429,20 @@ def train_grpo(cfg, asr=None):
         if rank != 0:
             continue
         n = max(1, st["n"])
-        rec = dict(it=it, world_size=world, groups=n_groups * world, sec=round(time.time() - t0, 1), err=float(err.mean()), sim=float(sim.mean()), mos=float(mos.mean()),
+        rec = dict(it=it, world_size=world, groups=n_groups * world, sec=round(time.time() - t0, 1), err=float(err.mean()), sim=float(sim.mean()),
                    loss=st["loss"] / n, kl=st["kl"] / n, clipfrac=st["clipfrac"] / n, ratio=st["ratio"] / n,
                    grad_norm=float(gn), lr=opt.param_groups[0]["lr"], skipped=st["skipped"],
                    kinds=[p["kind"] for p in prompts], n_steps=[r["n_steps"] for r in rolls])
+        if mos_fn is not None:
+            rec["mos"] = float(mos.mean())
+        if report_asr_metrics:
+            rec.update(wer=float(wer.mean()), cer=float(cer.mean()))
         log.write(json.dumps(rec) + "\n")
         log.flush()
         if run is not None:
             log_iteration(run, rec)
-        print(f"[grpo] it {it}: err {rec['err']:.4f} sim {rec['sim']:.4f} mos {rec['mos']:.2f} loss {rec['loss']:+.2e} "
+        mos_status = f" mos {rec['mos']:.2f}" if mos_fn is not None else ""
+        print(f"[grpo] it {it}: err {rec['err']:.4f} sim {rec['sim']:.4f}{mos_status} loss {rec['loss']:+.2e} "
               f"kl {rec['kl']:.2e} ratio {rec['ratio']:.5f} clip {rec['clipfrac']:.2f} gn {rec['grad_norm']:.2e} "
               f"lr {rec['lr']:.2e} skip {rec['skipped']} {rec['sec']} s", flush=True)
         if it % cfg.save_every == 0 or it == cfg.iters:

@@ -143,9 +143,10 @@ class ParakeetASR:
         self.runtime = ParakeetTdtRuntime(cfg)
 
     @torch.inference_mode()
-    def score_group(self, wavs, sr, text):
+    def score_group_metrics(self, wavs, sr, text):
         audio = _to_16k(wavs, sr).clamp(-1, 1).numpy()
         ref = words(text)
+        ref_chars = " ".join(ref)
         errors = []
         capacity = self.runtime.batch_capacity
         for start in range(0, len(audio), capacity):
@@ -153,8 +154,12 @@ class ParakeetASR:
             for result in self.runtime.forward("transcribe", inputs):
                 if isinstance(result, Exception):
                     raise result
-                errors.append(error_rate(ref, words(result["text"])))
-        return np.asarray(errors)
+                hyp = words(result["text"])
+                errors.append((error_rate(ref, hyp), error_rate(ref_chars, " ".join(hyp))))
+        return np.asarray(errors).T
+
+    def score_group(self, wavs, sr, text):
+        return self.score_group_metrics(wavs, sr, text)[0]
 
     def __call__(self, wav, sr, text, lang=None):
         return float(self.score_group(wav, sr, text)[0])

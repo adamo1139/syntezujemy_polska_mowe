@@ -53,6 +53,8 @@ def main():
     p.add_argument("--w_sim", type=float, default=1.0)
     p.add_argument("--w_asr", type=float, default=1.0)
     p.add_argument("--w_mos", type=float, default=0.4)
+    p.add_argument("--asr_metric", choices=("wer", "cer"), default="wer",
+                   help="Parakeet error used in the GRPO reward (both are logged)")
     p.add_argument("--asr_model", default="moondream/parakeet-ultra")
     p.add_argument("--asr_text_col", default="transcript", help="CSV column with the words the ASR reward scores")
     p.add_argument("--score_workers", type=int, default=1, help="groups scored in parallel; each worker builds its own Parakeet runtime (a custom asr= callable is shared)")
