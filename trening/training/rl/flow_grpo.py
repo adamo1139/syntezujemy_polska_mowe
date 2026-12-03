@@ -120,12 +120,15 @@ def ppo_backward(vf, vf_ref, h, style_ttl, latent_mask, text_mask, traj, adv, cl
         k, dt = st["k"], st["dt"]
         for i0 in range(0, G, mb):
             sl = slice(i0, i0 + mb)
-            A, x = A_all[sl], st["x"][sl]
+            A = A_all[sl]
+            x = st["x"][sl].to(latent_mask.device)
+            x_next = st["x_next"][sl].to(latent_mask.device)
+            old_logp = st["logp"][sl].to(latent_mask.device)
             frac = A.shape[0] / G
             v = vf_cond(vf, x, h, style_ttl, latent_mask, text_mask, k * dt, cfg, uncond)
             mean, sd = sde_mean_std(x, v, k, dt, noise_level)
-            logp = gauss_logp(st["x_next"][sl], mean * latent_mask, sd, latent_mask)
-            loss, ratio = clipped_surrogate(logp, st["logp"][sl], A, clip)
+            logp = gauss_logp(x_next, mean * latent_mask, sd, latent_mask)
+            loss, ratio = clipped_surrogate(logp, old_logp, A, clip)
             if beta > 0:
                 with torch.no_grad():
                     v_ref = vf_cond(vf_ref, x, h_ref, style_ttl, latent_mask, text_mask, k * dt, cfg, uncond)

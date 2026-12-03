@@ -333,6 +333,10 @@ def train_grpo(cfg, asr=None):
             size = min(rollout_bs, local_g - offset)
             x, traj = fg.rollout(vf, h, ref["style_ttl"], lmask, tmask, size, ld * ccf,
                                  n_steps, window, cfg.noise_level, gen, cfg.rollout_cfg, uncond)
+            if rollout_bs < local_g:
+                for step in traj:
+                    for key in ("x", "x_next", "logp"):
+                        step[key] = step[key].cpu()
             trajectories.append(traj)
             for batch in x.split(cfg.decode_bs):
                 z = decompress_latents((batch / ns) * std + mean, factor=ccf, target_channels=ld)
