@@ -2,11 +2,13 @@
 
 import argparse
 import csv
+import os
 import re
 from pathlib import Path
 
 import pandas as pd
 import torch
+import torch.distributed as dist
 
 from training.rl.rewards import ParakeetASR, words
 
@@ -33,29 +35,52 @@ def main():
              if (text := str(value).strip()) and words(text) and not numbers.search(text)]
     if not texts:
         parser.error("Po odfiltrowaniu liczb lista tekstów jest pusta.")
-    print(f"Walidacja: {len(texts)} tekstów, kolumna {col}", flush=True)
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    device = torch.device(args.device)
+    if world > 1:
+        if device.type == "cuda":
+            device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+            torch.cuda.set_device(device)
+        dist.init_process_group("gloo")
 
-    asr = ParakeetASR(args.asr_model, args.device)
+    local_texts = texts[rank::world]
+    print(f"Rank {rank}: {len(local_texts)}/{len(texts)} tekstów, kolumna {col}", flush=True)
+    records = []
+    try:
+        asr = ParakeetASR(args.asr_model, str(device))
+        for label, checkpoint in args.model:
+            model = MikolAI.from_pretrained(checkpoint, device=str(device))
+            for n, (row, text) in enumerate(local_texts, 1):
+                audio = model.synteza(text, cfg=args.cfg, kroki=16, ziarno=args.seed)
+                wer, cer = asr.score_group_metrics(audio[None], model.sample_rate, text)
+                records.append((label, row, text, args.seed, float(cer[0]), float(wer[0])))
+                if n % 50 == 0:
+                    print(f"Rank {rank} {label}: {n}/{len(local_texts)}", flush=True)
+            del model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        if world > 1:
+            gathered = [None] * world if rank == 0 else None
+            dist.gather_object(records, gathered, dst=0)
+            if rank != 0:
+                return
+            records = [record for shard in gathered for record in shard]
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    order = {label: i for i, (label, _) in enumerate(args.model)}
+    records.sort(key=lambda record: (order[record[0]], record[1]))
     args.out.mkdir(parents=True, exist_ok=True)
-    scores = {}
+    scores = {label: [] for label, _ in args.model}
     with (args.out / "wyniki.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         writer.writerow(["model", "row", "text", "seed", "cer", "wer"])
-        for label, checkpoint in args.model:
-            model = MikolAI.from_pretrained(checkpoint, device=args.device)
-            model_scores = []
-            for n, (row, text) in enumerate(texts, 1):
-                audio = model.synteza(text, cfg=args.cfg, kroki=16, ziarno=args.seed)
-                wer, cer = asr.score_group_metrics(audio[None], model.sample_rate, text)
-                model_scores.append((float(cer[0]), float(wer[0])))
-                writer.writerow([label, row, text, args.seed, cer[0], wer[0]])
-                if n % 50 == 0:
-                    file.flush()
-                    print(f"{label}: {n}/{len(texts)}", flush=True)
-            scores[label] = model_scores
-            del model
-            if torch.device(args.device).type == "cuda":
-                torch.cuda.empty_cache()
+        writer.writerows(records)
+        for label, _, _, _, cer, wer in records:
+            scores[label].append((cer, wer))
 
     for label, values in scores.items():
         cer, wer = (sum(metric) / len(values) for metric in zip(*values))
