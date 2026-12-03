@@ -447,6 +447,12 @@ def train_grpo(cfg, asr=None):
             rec["mos"] = float(mos.mean())
         if report_asr_metrics:
             rec.update(wer=float(wer.mean()), cer=float(cer.mean()))
+            if asr_metric == "cer" and cfg.w_asr > 0 and not (cfg.w_sim or cfg.w_mos):
+                skipped = np.all(np.isclose(adv, 0), axis=1)
+                perfect = np.all(cer == 0, axis=1)
+                rec.update(skipped_cer_zero=int((skipped & perfect).sum()),
+                           skipped_cer_nonzero=int((skipped & ~perfect).sum()),
+                           cer_best_of_group=float(cer.min(axis=1).mean()))
         log.write(json.dumps(rec) + "\n")
         log.flush()
         if run is not None:
