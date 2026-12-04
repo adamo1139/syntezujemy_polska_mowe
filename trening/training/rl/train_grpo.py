@@ -375,7 +375,14 @@ def train_grpo(cfg, asr=None):
             ]
         return dict(h=h, h_ref=h_ref, tmask=tmask, lmask=lmask, traj=traj, wav=wav, n_steps=n_steps)
 
-    def score(pr, wav):
+    trace_scoring = os.environ.get("GRPO_TRACE_SCORING") == "1"
+
+    def trace(it, group, stage):
+        if trace_scoring:
+            print(f"[grpo] rank={rank} it={it} group={group} {stage}", flush=True)
+
+    def score(pr, wav, it, group):
+        trace(it, group, "start ASR")
         a = asrs.get()                                         # this worker's own ASR model
         try:
             if not score_asr:
@@ -386,16 +393,21 @@ def train_grpo(cfg, asr=None):
                 wer = cer = np.array([a(w, sr, pr["target"], pr["lang"]) for w in wav])
         finally:
             asrs.put(a)
+        trace(it, group, "start ECAPA")
         # ECAPA scores the whole group, but its activation memory scales with batch size.
         sim = np.concatenate([
             sim_fn(wav[offset:offset + 8], sr, pr["ref"]["ecapa"])
             for offset in range(0, len(wav), 8)
         ]) if sim_fn is not None else np.zeros(len(wav))
+        trace(it, group, "start DNSMOS")
         mos = mos_fn.score_group(wav, sr) if mos_fn else np.zeros(len(wav))
-        extra_scores = [
-            np.concatenate([model.score_group(wav[i:i + quality_bs], sr) for i in range(0, len(wav), quality_bs)])
-            for _, _, model in quality_models
-        ]
+        extra_scores = []
+        for name, _, model in quality_models:
+            trace(it, group, f"start {name}")
+            extra_scores.append(np.concatenate([
+                model.score_group(wav[i:i + quality_bs], sr) for i in range(0, len(wav), quality_bs)
+            ]))
+        trace(it, group, "scores ready")
         return wer, cer, sim, mos, *extra_scores
 
     def save_checkpoint(it):
@@ -442,16 +454,19 @@ def train_grpo(cfg, asr=None):
         t0 = time.time()
         prompts = [pr for pr in (pick_prompt() for _ in range(cfg.prompts_per_iter)) for _ in range(cfg.prompt_repeat)]
         rolls, futs = [], []
-        for pr in prompts:                                     # Eq. 12 normalises over the whole iteration
+        for group, pr in enumerate(prompts):                    # Eq. 12 normalises over the whole iteration
+            trace(it, group, "start rollout")
             ro = rollout(pr)
-            futs.append(pool.submit(score, pr, ro.pop("wav")))
+            futs.append(pool.submit(score, pr, ro.pop("wav"), it, group))
             rolls.append(ro)
         scores = [f.result() for f in futs]
         local_scores = np.stack(scores)  # [groups, metrics, samples]
         if world > 1:
             local = torch.as_tensor(local_scores, device=dev).contiguous()
             gathered = local.new_empty((world * n_groups, *local.shape[1:]))
+            trace(it, "-", "enter score gather")
             dist.all_gather_into_tensor(gathered, local)
+            trace(it, "-", "score gather complete")
             local_scores = gathered.cpu().numpy()
         # Gather order: rank, prompt, metric, local sample. Group sibling ranks by prompt.
         teams = world // ranks_per_prompt
