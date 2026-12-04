@@ -207,6 +207,68 @@ class SheetMOS:
         return self.model.mean_net_inference(inputs)["scores"].cpu().numpy()
 
 
+class ProxyMOS:
+    def __init__(self, device):
+        import atexit
+        import subprocess
+        from pathlib import Path
+        from threading import Lock
+
+        from huggingface_hub import hf_hub_download
+
+        device = torch.device(device)
+        if device.type != "cuda":
+            raise ValueError("ProxyMOS requires CUDA.")
+        python = os.environ.get("PROXYMOS_PYTHON")
+        if not python or not Path(python).is_file():
+            raise ValueError("Set PROXYMOS_PYTHON to the isolated fairseq2 environment's Python.")
+        checkpoint = os.environ.get("PROXYMOS_CHECKPOINT") or hf_hub_download(
+            "lab260/ProxyMos", "best_model_full.pt"
+        )
+        self.lock = Lock()
+        env = os.environ.copy()
+        lib = str(Path(python).absolute().parent.parent / "lib")
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            path for path in (lib, env.get("LD_LIBRARY_PATH")) if path
+        )
+        self.process = subprocess.Popen(
+            [python, str(Path(__file__).with_name("proxymos_worker.py")), str(device), checkpoint],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
+        )
+        atexit.register(self._close)
+        self._receive()
+
+    def _close(self):
+        import subprocess
+
+        self.process.stdin.close()
+        self.process.stdout.close()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+    def _receive(self):
+        import pickle
+
+        try:
+            ok, result = pickle.load(self.process.stdout)
+        except EOFError as exc:
+            raise RuntimeError("ProxyMOS worker exited. See its stderr.") from exc
+        if not ok:
+            raise RuntimeError(f"ProxyMOS worker failed:\n{result}")
+        return result
+
+    def score_group(self, wavs, sr):
+        import pickle
+
+        with self.lock:
+            pickle.dump((np.asarray(wavs, dtype=np.float32), sr), self.process.stdin)
+            self.process.stdin.flush()
+            return self._receive()
+
+
 class UTMOS22:
     def __init__(self, device):
         from training.utmos import wczytaj_utmos
