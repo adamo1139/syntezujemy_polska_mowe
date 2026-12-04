@@ -56,8 +56,7 @@ def main():
     p.add_argument("--w_asr", type=float, default=1.0)
     p.add_argument("--w_mos", type=float, default=0.4)
     p.add_argument("--w_utmos", type=float, default=0.0, help="UTMOS22 strong reward weight")
-    p.add_argument("--w_nisqa", type=float, default=0.0, help="NISQA v2 overall MOS reward weight (CPU)")
-    p.add_argument("--quality_bs", type=int, default=4, help="batch size for UTMOS22 and NISQA")
+    p.add_argument("--quality_bs", type=int, default=4, help="batch size for UTMOS22")
     p.add_argument("--asr_metric", choices=("wer", "cer"), default="wer",
                    help="Parakeet error used in the GRPO reward (both are logged)")
     p.add_argument("--asr_model", default="moondream/parakeet-ultra")
