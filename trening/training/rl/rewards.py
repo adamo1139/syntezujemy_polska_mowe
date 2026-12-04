@@ -129,6 +129,37 @@ class DNSMOS:
         return float(self.score_group(wav[None], sr)[0])
 
 
+class UTMOS22:
+    def __init__(self, device):
+        from training.utmos import wczytaj_utmos
+
+        self.device = torch.device(device)
+        self.model = wczytaj_utmos(self.device)
+
+    @torch.no_grad()
+    def score_group(self, wavs, sr):
+        audio = torch.as_tensor(wavs, dtype=torch.float32, device=self.device)
+        return self.model(audio.clamp(-1, 1), sr).cpu().numpy()
+
+
+class NISQAMOS:
+    def __init__(self):
+        from torchmetrics.functional.audio.nisqa import non_intrusive_speech_quality_assessment
+
+        self.predict = non_intrusive_speech_quality_assessment
+        # Serialize first-time weight caching across local torchrun processes.
+        import fcntl
+        import tempfile
+        with open(os.path.join(tempfile.gettempdir(), "mikolai-nisqa-init.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.score_group(np.zeros((1, 48000), dtype=np.float32), 48000)
+
+    @torch.no_grad()
+    def score_group(self, wavs, sr):
+        audio = torch.as_tensor(wavs, dtype=torch.float32).clamp(-1, 1)
+        return self.predict(audio, sr)[..., 0].cpu().numpy()
+
+
 class ParakeetASR:
     """Score one rollout group with Parakeet Ultra, using the same Polish tokenization on both sides."""
 

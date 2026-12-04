@@ -159,7 +159,7 @@ def init_wandb_for_ranks(cfg, start, rank, world, device):
 def train_grpo(cfg, asr=None):
     """cfg: the CLI namespace (cli.py). asr: optional (wav, sr, target_text, lang) -> error rate in [0, 1];
     default Parakeet Ultra WER against the CSV's `asr_text_col` (one Parakeet runtime per scoring worker)."""
-    from training.rl.rewards import DNSMOS, SpeakerSim, ParakeetASR
+    from training.rl.rewards import DNSMOS, NISQAMOS, ParakeetASR, SpeakerSim, UTMOS22
 
     dev = torch.device(cfg.device)
     world = dist.get_world_size() if dist.is_initialized() else 1
@@ -249,6 +249,14 @@ def train_grpo(cfg, asr=None):
         else df["text"].tolist()
     sim_fn = SpeakerSim(cfg.score_device or cfg.device) if cfg.w_sim else None
     mos_fn = DNSMOS(cfg.score_device or cfg.device) if cfg.w_mos > 0 else None
+    w_utmos = getattr(cfg, "w_utmos", 0.0)
+    w_nisqa = getattr(cfg, "w_nisqa", 0.0)
+    quality_bs = getattr(cfg, "quality_bs", 4)
+    quality_models = []
+    if w_utmos:
+        quality_models.append(("utmos22", w_utmos, UTMOS22(cfg.score_device or cfg.device)))
+    if w_nisqa:
+        quality_models.append(("nisqa", w_nisqa, NISQAMOS()))
     rng = random.Random(cfg.seed)                             # the reference pool and hard cases: fixed by the seed
     by_spk = {}
     for i, s in enumerate(df["speaker_id"].tolist()):
@@ -370,7 +378,11 @@ def train_grpo(cfg, asr=None):
             for offset in range(0, len(wav), 8)
         ]) if sim_fn is not None else np.zeros(len(wav))
         mos = mos_fn.score_group(wav, sr) if mos_fn else np.zeros(len(wav))
-        return wer, cer, sim, mos
+        extra_scores = [
+            np.concatenate([model.score_group(wav[i:i + quality_bs], sr) for i in range(0, len(wav), quality_bs)])
+            for _, _, model in quality_models
+        ]
+        return wer, cer, sim, mos, *extra_scores
 
     def save_checkpoint(it):
         sd = {k: v.detach().cpu().clone() for k, v in (ema or vf.state_dict()).items()}
@@ -429,10 +441,13 @@ def train_grpo(cfg, asr=None):
             local_scores = gathered.cpu().numpy()
         # Gather order: rank, prompt, metric, local sample. Group sibling ranks by prompt.
         teams = world // ranks_per_prompt
-        scores_by_team = local_scores.reshape(teams, ranks_per_prompt, n_groups, 4, local_g)
-        wer, cer, sim, mos = scores_by_team.transpose(3, 0, 2, 1, 4).reshape(4, teams * n_groups, cfg.G)
+        num_metrics = local_scores.shape[1]
+        scores_by_team = local_scores.reshape(teams, ranks_per_prompt, n_groups, num_metrics, local_g)
+        metrics_by_prompt = scores_by_team.transpose(3, 0, 2, 1, 4).reshape(num_metrics, teams * n_groups, cfg.G)
+        wer, cer, sim, mos, *quality_scores = metrics_by_prompt
+        extra_rewards = [(weight, values) for (_, weight, _), values in zip(quality_models, quality_scores)]
         err = cer if asr_metric == "cer" else wer
-        adv, _ = fg.advantages(sim, err, mos, cfg.w_sim, cfg.w_asr, cfg.w_mos)
+        adv, _ = fg.advantages(sim, err, mos, cfg.w_sim, cfg.w_asr, cfg.w_mos, extra_rewards=extra_rewards)
         team, member = divmod(rank, ranks_per_prompt)
         team_adv = adv.reshape(teams, n_groups, cfg.G)[team]
         rank_adv = team_adv[:, member * local_g:(member + 1) * local_g]
@@ -475,9 +490,11 @@ def train_grpo(cfg, asr=None):
             rec["sim"] = float(sim.mean())
         if mos_fn is not None:
             rec["mos"] = float(mos.mean())
+        for (name, _, _), values in zip(quality_models, quality_scores):
+            rec[name] = float(values.mean())
         if report_asr_metrics:
             rec.update(wer=float(wer.mean()), cer=float(cer.mean()))
-            if asr_metric == "cer" and cfg.w_asr > 0 and not (cfg.w_sim or cfg.w_mos):
+            if asr_metric == "cer" and cfg.w_asr > 0 and not (cfg.w_sim or cfg.w_mos or quality_models):
                 skipped = np.all(np.isclose(adv, 0), axis=1)
                 perfect = np.all(cer == 0, axis=1)
                 rec.update(skipped_cer_zero=int((skipped & perfect).sum()),

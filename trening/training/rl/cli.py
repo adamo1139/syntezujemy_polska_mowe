@@ -55,6 +55,9 @@ def main():
     p.add_argument("--w_sim", type=float, default=1.0)
     p.add_argument("--w_asr", type=float, default=1.0)
     p.add_argument("--w_mos", type=float, default=0.4)
+    p.add_argument("--w_utmos", type=float, default=0.0, help="UTMOS22 strong reward weight")
+    p.add_argument("--w_nisqa", type=float, default=0.0, help="NISQA v2 overall MOS reward weight (CPU)")
+    p.add_argument("--quality_bs", type=int, default=4, help="batch size for UTMOS22 and NISQA")
     p.add_argument("--asr_metric", choices=("wer", "cer"), default="wer",
                    help="Parakeet error used in the GRPO reward (both are logged)")
     p.add_argument("--asr_model", default="moondream/parakeet-ultra")
@@ -71,6 +74,8 @@ def main():
     p.add_argument("--save_every", type=int, default=250, help="iterations between retained inference checkpoints")
     p.add_argument("--save_state_every", type=int, help="iterations between rolling resume saves (defaults to --save_every)")
     args = p.parse_args()
+    if args.quality_bs < 1:
+        p.error("--quality_bs must be positive")
     if args.save_every < 1 or (args.save_state_every is not None and args.save_state_every < 1):
         p.error("checkpoint intervals must be positive")
     if args.rollout_bs is not None and args.rollout_bs < 1:
