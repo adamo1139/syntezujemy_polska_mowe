@@ -29,8 +29,16 @@ def _to_16k(wav, sr, kaiser=False):
     return torchaudio.functional.resample(w, sr, 16000)
 
 
+try:
+    from rapidfuzz.distance.Levenshtein import distance as _native_edit_distance
+except ImportError:
+    _native_edit_distance = None
+
+
 def error_rate(ref, hyp):
     """Levenshtein distance between two token lists over the reference length, capped at 1 (WER on words)."""
+    if _native_edit_distance is not None:
+        return min(1.0, _native_edit_distance(ref, hyp) / max(1, len(ref)))
     d = list(range(len(hyp) + 1))
     for i, r in enumerate(ref, 1):
         prev, d[0] = d[0], i
@@ -154,16 +162,23 @@ class ParakeetASR:
         )
         cfg = SimpleNamespace(model_path=path, device=device, cpu_threads=min(4, torch.get_num_threads()))
         self.runtime = ParakeetTdtRuntime(cfg)
+        self.device = torch.device(device)
+        self.resamplers = {}
 
     @torch.inference_mode()
     def score_group_metrics(self, wavs, sr, text):
-        audio = _to_16k(wavs, sr).clamp(-1, 1).numpy()
+        audio = torch.as_tensor(wavs, dtype=torch.float32)
+        if sr != 16000 and sr not in self.resamplers:
+            self.resamplers[sr] = torchaudio.transforms.Resample(sr, 16000).to(self.device)
         ref = words(text)
         ref_chars = " ".join(ref)
         errors = []
         capacity = self.runtime.batch_capacity
-        for start in range(0, len(audio), capacity):
-            inputs = [{"audio": w, "sample_rate": 16000} for w in audio[start:start + capacity]]
+        for batch in audio.split(capacity):
+            if sr != 16000:
+                batch = self.resamplers[sr](batch.to(self.device))
+            batch = batch.clamp(-1, 1).cpu().numpy()
+            inputs = [{"audio": w, "sample_rate": 16000} for w in batch]
             for result in self.runtime.forward("transcribe", inputs):
                 if isinstance(result, Exception):
                     raise result

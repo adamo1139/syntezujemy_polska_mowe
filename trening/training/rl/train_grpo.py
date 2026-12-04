@@ -11,6 +11,7 @@ the VF's `tile` is also the text encoder's key, so it is saved on both sides.
 
 import copy
 import json
+from functools import lru_cache
 import os
 import queue
 import random
@@ -304,6 +305,13 @@ def train_grpo(cfg, asr=None):
     del ds, df, texts, langs, targets, left, rows, by_spk
     rng = random.Random(cfg.seed + start)
 
+    cached_ids = lru_cache(maxsize=8192)(to_ids)
+
+    @lru_cache(maxsize=8192)
+    def history_ids(previous):
+        from training.data.text_vocab import normalize_text
+        return text_to_indices(normalize_text(previous))[-te.context_chars:]
+
     def pick_prompt():
         for _ in range(100):                                   # a hard case can exceed --max_tokens: draw again
             ipa, target, lang, previous = rng.choice(prompts_pool)
@@ -311,11 +319,11 @@ def train_grpo(cfg, asr=None):
             if rng.random() < cfg.hard_frac and len(ipa.split()) >= 3:
                 kind, ipa, text = hard_variant(ipa, target if has_text else None, rng.choice(("lwr", "smr", "gsr")), rng)
                 target = text if has_text else ipa
-            ids = to_ids(ipa, lang)
+            ids = cached_ids(ipa, lang)
             if len(ids) <= cfg.max_tokens:
                 return dict(ids=ids, target=target, lang=lang, previous=previous, kind=kind, ref=rng.choice(refs))
         ipa, target, lang, previous = rng.choice(prompts_pool)          # every draw too long: a plain prompt (always fits)
-        return dict(ids=to_ids(ipa, lang), target=target, lang=lang, previous=previous, kind="row", ref=rng.choice(refs))
+        return dict(ids=cached_ids(ipa, lang), target=target, lang=lang, previous=previous, kind="row", ref=rng.choice(refs))
 
     @torch.no_grad()
     def rollout(pr):
@@ -326,8 +334,7 @@ def train_grpo(cfg, asr=None):
         lmask = get_latent_mask((dur * sr).long(), hop, ccf)
         ctx = None
         if pr["previous"] and te.context_chars and base.get("text_audio_history"):
-            from training.data.text_vocab import normalize_text
-            prev = text_to_indices(normalize_text(pr["previous"]))[-te.context_chars:]
+            prev = history_ids(pr["previous"])
             ctx = pack_context([(ids.new_tensor(prev), ids[0], ids[0, :0])])
         h = te(ids, ref["style_ttl"], text_mask=tmask, context=ctx)
         h_ref = te_ref(ids, ref["style_ttl"], text_mask=tmask, context=ctx)
