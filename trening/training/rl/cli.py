@@ -64,6 +64,7 @@ def main():
     p.add_argument("--w_wer", type=float, default=0.0, help="additional Parakeet WER penalty alongside --asr_metric cer")
     p.add_argument("--asr_model", default="moondream/parakeet-ultra")
     p.add_argument("--asr_text_col", default="transcript", help="CSV column with the words the ASR reward scores")
+    p.add_argument("--serial_scoring", action="store_true", help="finish scoring each group before the next rollout")
     p.add_argument("--score_workers", type=int, default=1, help="groups scored in parallel; each worker builds its own Parakeet runtime (a custom asr= callable is shared)")
     # prompts and references (Sec 2.5)
     p.add_argument("--hard_frac", type=float, default=0.3, help="share of prompts turned into a hard case (lwr/smr/gsr)")

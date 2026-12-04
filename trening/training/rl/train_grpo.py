@@ -445,6 +445,7 @@ def train_grpo(cfg, asr=None):
     pool = ThreadPoolExecutor(max_workers=cfg.score_workers,
                               initializer=torch.cuda.set_device if scoring_device.type == "cuda" else None,
                               initargs=(scoring_device,) if scoring_device.type == "cuda" else ())
+    serial_scoring = getattr(cfg, "serial_scoring", False)
     save_state_every = getattr(cfg, "save_state_every", None) or cfg.save_every
     for it in range(start, cfg.iters + 1):
         if world > 1:
@@ -457,7 +458,12 @@ def train_grpo(cfg, asr=None):
         for group, pr in enumerate(prompts):                    # Eq. 12 normalises over the whole iteration
             trace(it, group, "start rollout")
             ro = rollout(pr)
-            futs.append(pool.submit(score, pr, ro.pop("wav"), it, group))
+            future = pool.submit(score, pr, ro.pop("wav"), it, group)
+            futs.append(future)
+            if serial_scoring:
+                # A reward runtime can capture a CUDA graph on its worker thread.
+                # Wait before launching eager decoder operations on this device.
+                future.result()
             rolls.append(ro)
         scores = [f.result() for f in futs]
         local_scores = np.stack(scores)  # [groups, metrics, samples]
