@@ -137,6 +137,22 @@ class DNSMOS:
         return float(self.score_group(wav[None], sr)[0])
 
 
+class DistillMOS:
+    def __init__(self, device):
+        self.device = torch.device(device)
+        if self.device.type != "cuda":
+            raise ValueError("Distill-MOS reward requires a CUDA scoring device")
+        from distillmos import ConvTransformerSQAModel
+
+        self.model = ConvTransformerSQAModel().eval().requires_grad_(False).to(self.device)
+
+    @torch.no_grad()
+    def score_group(self, wavs, sr):
+        audio = torch.as_tensor(wavs, dtype=torch.float32, device=self.device)
+        audio = _to_16k(audio, sr).clamp(-1, 1)
+        return self.model(audio).reshape(-1).cpu().numpy()
+
+
 class UTMOS22:
     def __init__(self, device):
         from training.utmos import wczytaj_utmos
