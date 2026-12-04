@@ -160,7 +160,7 @@ def init_wandb_for_ranks(cfg, start, rank, world, device):
 def train_grpo(cfg, asr=None):
     """cfg: the CLI namespace (cli.py). asr: optional (wav, sr, target_text, lang) -> error rate in [0, 1];
     default Parakeet Ultra WER against the CSV's `asr_text_col` (one Parakeet runtime per scoring worker)."""
-    from training.rl.rewards import DNSMOS, DistillMOS, ParakeetASR, SpeakerSim, UTMOS22
+    from training.rl.rewards import DNSMOS, DistillMOS, ParakeetASR, SheetMOS, SpeakerSim, UTMOS22
 
     dev = torch.device(cfg.device)
     world = dist.get_world_size() if dist.is_initialized() else 1
@@ -252,12 +252,15 @@ def train_grpo(cfg, asr=None):
     mos_fn = DNSMOS(cfg.score_device or cfg.device) if cfg.w_mos > 0 else None
     w_utmos = getattr(cfg, "w_utmos", 0.0)
     w_distill_mos = getattr(cfg, "w_distill_mos", 0.0)
+    w_sheet_mos = getattr(cfg, "w_sheet_mos", 0.0)
     quality_bs = getattr(cfg, "quality_bs", 4)
     quality_models = []
     if w_utmos:
         quality_models.append(("utmos22", w_utmos, UTMOS22(cfg.score_device or cfg.device)))
     if w_distill_mos:
         quality_models.append(("distill_mos", w_distill_mos, DistillMOS(cfg.score_device or cfg.device)))
+    if w_sheet_mos:
+        quality_models.append(("sheet_mos", w_sheet_mos, SheetMOS(cfg.score_device or cfg.device)))
     rng = random.Random(cfg.seed)                             # the reference pool and hard cases: fixed by the seed
     by_spk = {}
     for i, s in enumerate(df["speaker_id"].tolist()):

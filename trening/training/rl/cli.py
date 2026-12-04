@@ -57,7 +57,8 @@ def main():
     p.add_argument("--w_mos", type=float, default=0.4)
     p.add_argument("--w_utmos", type=float, default=0.0, help="UTMOS22 strong reward weight")
     p.add_argument("--w_distill_mos", type=float, default=0.0, help="Distill-MOS reward weight (CUDA)")
-    p.add_argument("--quality_bs", type=int, default=4, help="batch size for UTMOS22 and Distill-MOS")
+    p.add_argument("--w_sheet_mos", type=float, default=0.0, help="SHEET BVCC WavLM Large reward weight (CUDA)")
+    p.add_argument("--quality_bs", type=int, default=4, help="batch size for UTMOS22, Distill-MOS and SHEET")
     p.add_argument("--asr_metric", choices=("wer", "cer"), default="wer",
                    help="Parakeet error used in the GRPO reward (both are logged)")
     p.add_argument("--asr_model", default="moondream/parakeet-ultra")

@@ -153,6 +153,60 @@ class DistillMOS:
         return self.model(audio).reshape(-1).cpu().numpy()
 
 
+class SheetMOS:
+    MODEL_ID = "bvcc/sslmos-wavlm_large/1337"
+
+    def __init__(self, device):
+        self.device = torch.device(device)
+        if self.device.type != "cuda":
+            raise ValueError("SHEET MOS reward requires a CUDA scoring device")
+
+        import yaml
+        from huggingface_hub import hf_hub_download
+        from sheet.models.sslmos import SSLMOS
+
+        def download(filename):
+            return hf_hub_download("unilight/sheet-models", f"{self.MODEL_ID}/{filename}")
+
+        with open(download("config.yml"), encoding="utf-8") as file:
+            config = yaml.safe_load(file)
+        self.model = self._build_model(SSLMOS, config)
+        weights = torch.load(download("checkpoint-best.bin"), map_location="cpu", mmap=True, weights_only=True)
+        self.model.load_state_dict(weights)
+        self.model.eval().requires_grad_(False).to(self.device)
+
+    @staticmethod
+    def _build_model(model_type, config):
+        import sys
+        from types import ModuleType
+
+        from s3prl.upstream.wavlm.hubconf import wavlm_large
+
+        # The full S3PRL registry imports unrelated backends that require removed
+        # torchaudio APIs. Register only the upstream used by this checkpoint.
+        name = "s3prl.hub"
+        if name in sys.modules:
+            return model_type(config["model_input"], **config["model_params"])
+        registry = ModuleType(name)
+        registry.wavlm_large = wavlm_large
+        registry.options = lambda only_registered_ckpt=False: ["wavlm_large"]
+        sys.modules[name] = registry
+        try:
+            return model_type(config["model_input"], **config["model_params"])
+        finally:
+            sys.modules.pop(name, None)
+
+    @torch.no_grad()
+    def score_group(self, wavs, sr):
+        audio = torch.as_tensor(wavs, dtype=torch.float32, device=self.device)
+        audio = _to_16k(audio, sr).clamp(-1, 1)
+        if audio.shape[-1] < 1040:
+            audio = torch.nn.functional.pad(audio, (0, 1040 - audio.shape[-1]))
+        lengths = torch.full((len(audio),), audio.shape[-1], dtype=torch.long, device=self.device)
+        inputs = {"waveform": audio, "waveform_lengths": lengths}
+        return self.model.mean_net_inference(inputs)["scores"].cpu().numpy()
+
+
 class UTMOS22:
     def __init__(self, device):
         from training.utmos import wczytaj_utmos
