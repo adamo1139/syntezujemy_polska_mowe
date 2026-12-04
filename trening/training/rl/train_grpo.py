@@ -236,9 +236,13 @@ def train_grpo(cfg, asr=None):
                             affricate_ligatures=bool(full.get("affricate_ligatures", False)))
     df = ds.df
     asr_metric = getattr(cfg, "asr_metric", "wer")
-    report_asr_metrics = asr is None and cfg.w_asr > 0
+    w_wer = getattr(cfg, "w_wer", 0.0)
+    if w_wer and (asr is not None or asr_metric != "cer"):
+        raise ValueError("--w_wer requires Parakeet and --asr_metric cer")
+    score_asr = cfg.w_asr > 0 or w_wer > 0
+    report_asr_metrics = asr is None and score_asr
     asrs = queue.Queue()                                       # one ASR model per scoring worker
-    if asr is None and cfg.w_asr > 0:
+    if report_asr_metrics:
         if cfg.asr_text_col not in df.columns:
             raise ValueError(f"the ASR reward needs the words of each row: no '{cfg.asr_text_col}' column in {cfg.data}")
         for _ in range(cfg.score_workers):
@@ -288,7 +292,7 @@ def train_grpo(cfg, asr=None):
                 n += 1
     ref_rows = {r["row"] for r in refs}
     rows = [i for i in range(len(df)) if i not in ref_rows]   # a reference clip is never also a prompt
-    if cfg.w_asr > 0:
+    if score_asr:
         rows = [i for i in rows if targets[i]]                 # the WER reward needs each prompt's words
     has_text = cfg.asr_text_col in df.columns                 # the hard cases repeat the same words in the ASR text
 
@@ -374,7 +378,7 @@ def train_grpo(cfg, asr=None):
     def score(pr, wav):
         a = asrs.get()                                         # this worker's own ASR model
         try:
-            if cfg.w_asr <= 0:
+            if not score_asr:
                 wer = cer = np.zeros(len(wav))
             elif isinstance(a, ParakeetASR):
                 wer, cer = a.score_group_metrics(wav, sr, pr["target"])
@@ -456,6 +460,8 @@ def train_grpo(cfg, asr=None):
         metrics_by_prompt = scores_by_team.transpose(3, 0, 2, 1, 4).reshape(num_metrics, teams * n_groups, cfg.G)
         wer, cer, sim, mos, *quality_scores = metrics_by_prompt
         extra_rewards = [(weight, values) for (_, weight, _), values in zip(quality_models, quality_scores)]
+        if w_wer:
+            extra_rewards.append((w_wer, -wer))
         err = cer if asr_metric == "cer" else wer
         adv, _ = fg.advantages(sim, err, mos, cfg.w_sim, cfg.w_asr, cfg.w_mos, extra_rewards=extra_rewards)
         team, member = divmod(rank, ranks_per_prompt)
@@ -504,7 +510,7 @@ def train_grpo(cfg, asr=None):
             rec[name] = float(values.mean())
         if report_asr_metrics:
             rec.update(wer=float(wer.mean()), cer=float(cer.mean()))
-            if asr_metric == "cer" and cfg.w_asr > 0 and not (cfg.w_sim or cfg.w_mos or quality_models):
+            if asr_metric == "cer" and cfg.w_asr > 0 and not (cfg.w_sim or cfg.w_mos or quality_models or w_wer):
                 skipped = np.all(np.isclose(adv, 0), axis=1)
                 perfect = np.all(cer == 0, axis=1)
                 rec.update(skipped_cer_zero=int((skipped & perfect).sum()),

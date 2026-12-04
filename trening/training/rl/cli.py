@@ -61,6 +61,7 @@ def main():
     p.add_argument("--quality_bs", type=int, default=4, help="batch size for UTMOS22, Distill-MOS and SHEET")
     p.add_argument("--asr_metric", choices=("wer", "cer"), default="wer",
                    help="Parakeet error used in the GRPO reward (both are logged)")
+    p.add_argument("--w_wer", type=float, default=0.0, help="additional Parakeet WER penalty alongside --asr_metric cer")
     p.add_argument("--asr_model", default="moondream/parakeet-ultra")
     p.add_argument("--asr_text_col", default="transcript", help="CSV column with the words the ASR reward scores")
     p.add_argument("--score_workers", type=int, default=1, help="groups scored in parallel; each worker builds its own Parakeet runtime (a custom asr= callable is shared)")
@@ -75,6 +76,8 @@ def main():
     p.add_argument("--save_every", type=int, default=250, help="iterations between retained inference checkpoints")
     p.add_argument("--save_state_every", type=int, help="iterations between rolling resume saves (defaults to --save_every)")
     args = p.parse_args()
+    if args.w_wer < 0 or (args.w_wer and args.asr_metric != "cer"):
+        p.error("--w_wer must be nonnegative and requires --asr_metric cer when enabled")
     if args.quality_bs < 1:
         p.error("--quality_bs must be positive")
     if args.save_every < 1 or (args.save_state_every is not None and args.save_state_every < 1):
