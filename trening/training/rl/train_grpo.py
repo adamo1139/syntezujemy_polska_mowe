@@ -252,6 +252,7 @@ def train_grpo(cfg, asr=None):
             asrs.put(asr)
     targets = df[cfg.asr_text_col].fillna("").astype(str).str.strip().tolist() if cfg.asr_text_col in df.columns \
         else df["text"].tolist()
+    fixed_sim_scale = getattr(cfg, "sim_fixed_scale", False) and bool(cfg.w_sim)
     sim_fn = SpeakerSim(cfg.score_device or cfg.device) if cfg.w_sim else None
     mos_fn = DNSMOS(cfg.score_device or cfg.device) if cfg.w_mos > 0 else None
     w_utmos = getattr(cfg, "w_utmos", 0.0)
@@ -299,12 +300,12 @@ def train_grpo(cfg, asr=None):
                 refs.append(dict(row=i, style_ttl=ref_enc(z_ref, mask=ref_mask), style_dp=s_dp,
                                  ecapa=sim_fn.embed(wav.numpy(), sr)[0] if sim_fn is not None else None))
                 n += 1
-            if sim_fn is not None and getattr(cfg, "sim_reference_floor", False) and n:
+            if sim_fn is not None and (fixed_sim_scale or getattr(cfg, "sim_reference_floor", False)) and n:
                 speaker_refs = refs[first_ref:]
-                target, ceiling = sim_fn.reference_target([ref["ecapa"] for ref in speaker_refs])
+                target, ceiling, spread = sim_fn.reference_target([ref["ecapa"] for ref in speaker_refs])
                 for ref in speaker_refs:
-                    ref.update(ecapa=target, sim_ceiling=ceiling)
-                print(f"[grpo] ECAPA {s}: {n} references, similarity reward saturates at {ceiling.item():.4f}")
+                    ref.update(ecapa=target, sim_ceiling=ceiling, sim_scale=max(spread, 0.01))
+                print(f"[grpo] ECAPA {s}: {n} references, similarity reward saturates at {ceiling:.4f}, reference std {spread:.4f}")
     ref_rows = {r["row"] for r in refs}
     rows = [i for i in range(len(df)) if i not in ref_rows]   # a reference clip is never also a prompt
     if score_asr:
@@ -423,6 +424,11 @@ def train_grpo(cfg, asr=None):
                 model.score_group(wav[i:i + quality_bs], sr) for i in range(0, len(wav), quality_bs)
             ]))
         trace(it, group, "scores ready")
+        if fixed_sim_scale:
+            # sim already saturates at the reference threshold. Gather both quantities
+            # because each group may have a different speaker and calibration.
+            deficit = np.maximum(pr["ref"]["sim_ceiling"] - sim, 0)
+            extra_scores.extend((deficit, -deficit / pr["ref"]["sim_scale"]))
         return wer, cer, sim, mos, *extra_scores
 
     def save_checkpoint(it):
@@ -495,11 +501,15 @@ def train_grpo(cfg, asr=None):
         scores_by_team = local_scores.reshape(teams, ranks_per_prompt, n_groups, num_metrics, local_g)
         metrics_by_prompt = scores_by_team.transpose(3, 0, 2, 1, 4).reshape(num_metrics, teams * n_groups, cfg.G)
         wer, cer, sim, mos, *quality_scores = metrics_by_prompt
+        sim_penalty = None
+        if fixed_sim_scale:
+            *quality_scores, sim_deficit, sim_penalty = quality_scores
         extra_rewards = [(weight, values) for (_, weight, _), values in zip(quality_models, quality_scores)]
         if w_wer:
             extra_rewards.append((w_wer, -wer))
         err = cer if asr_metric == "cer" else wer
-        adv, _ = fg.advantages(sim, err, mos, cfg.w_sim, cfg.w_asr, cfg.w_mos, extra_rewards=extra_rewards)
+        adv, _ = fg.advantages(sim, err, mos, cfg.w_sim, cfg.w_asr, cfg.w_mos, extra_rewards=extra_rewards,
+                               sim_penalty=sim_penalty)
         team, member = divmod(rank, ranks_per_prompt)
         team_adv = adv.reshape(teams, n_groups, cfg.G)[team]
         rank_adv = team_adv[:, member * local_g:(member + 1) * local_g]
@@ -540,6 +550,10 @@ def train_grpo(cfg, asr=None):
                    kinds=[p["kind"] for p in prompts], n_steps=[r["n_steps"] for r in rolls])
         if sim_fn is not None:
             rec["sim"] = float(sim.mean())
+        if fixed_sim_scale:
+            below = sim_deficit > 0
+            rec["sim_below_fraction"] = float(below.mean())
+            rec["sim_mean_deficit_below"] = float(sim_deficit[below].mean()) if below.any() else 0.0
         if mos_fn is not None:
             rec["mos"] = float(mos.mean())
         for (name, _, _), values in zip(quality_models, quality_scores):

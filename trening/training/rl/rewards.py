@@ -73,14 +73,14 @@ class SpeakerSim:
 
     @staticmethod
     def reference_target(embeddings):
-        """Centroid and leave-one-out lower-quartile cosine for one speaker."""
+        """Centroid, lower quartile and population std of leave-one-out cosine agreement."""
         if len(embeddings) < 4:
             raise ValueError("Similarity calibration requires at least four reference clips per speaker")
         vectors = torch.stack(embeddings).float()
         total = vectors.sum(dim=0)
         others = torch.nn.functional.normalize(total - vectors, dim=-1)
         agreement = (vectors * others).sum(dim=-1)
-        return torch.nn.functional.normalize(total, dim=0), torch.quantile(agreement, 0.25)
+        return torch.nn.functional.normalize(total, dim=0), torch.quantile(agreement, 0.25).item(), agreement.std(unbiased=False).item()
 
     def __call__(self, wavs, sr, ref_emb, ceiling=None):
         """Cosine of each of `wavs` ([T] or [B, T]) to the unit-norm reference embedding. Returns [B]."""

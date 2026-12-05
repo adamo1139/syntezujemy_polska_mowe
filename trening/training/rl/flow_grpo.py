@@ -93,12 +93,16 @@ def rollout(vf, h, style_ttl, latent_mask, text_mask, group_size, channels, n_st
     return x, traj
 
 
-def advantages(sim, err, mos, w_sim=1.0, w_err=1.0, w_mos=0.4, extra_rewards=()):
+def advantages(sim, err, mos, w_sim=1.0, w_err=1.0, w_mos=0.4, extra_rewards=(), *, sim_penalty=None):
     """sim / err / mos: [n_prompts, G] (speaker cosine, ASR error rate, DNSMOS OVRL).
     Eq. 12: R = sum of weighted rewards, each divided by its std over the iteration. Eq. 9: A = (R - mean(R)) / std(R)
     within each prompt's group; a zero-std group gets A = 0. Returns (A, R)."""
-    parts = [(w_sim, sim), (w_err, -err), (w_mos, mos), *extra_rewards]
+    parts = [(w_err, -err), (w_mos, mos), *extra_rewards]
+    if sim_penalty is None:
+        parts.insert(0, (w_sim, sim))
     r = sum(w * x / max(float(x.std()), 1e-6) for w, x in parts if w)
+    if sim_penalty is not None:
+        r = r + w_sim * sim_penalty  # already scaled by the fixed reference spread
     sd = r.std(1, keepdims=True)
     a = np.where(sd > 1e-6, (r - r.mean(1, keepdims=True)) / np.maximum(sd, 1e-6), 0.0)
     return a, r
