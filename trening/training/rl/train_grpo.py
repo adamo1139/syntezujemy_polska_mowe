@@ -280,6 +280,9 @@ def train_grpo(cfg, asr=None):
     refs = []
     with torch.no_grad():
         for s in spks:
+            if len(refs) >= cfg.ref_pool:
+                break
+            first_ref = len(refs)
             n = 0
             for i in rng.sample(by_spk[s], len(by_spk[s])):
                 if n >= cfg.ref_pool_per_spk or len(refs) >= cfg.ref_pool:
@@ -296,6 +299,12 @@ def train_grpo(cfg, asr=None):
                 refs.append(dict(row=i, style_ttl=ref_enc(z_ref, mask=ref_mask), style_dp=s_dp,
                                  ecapa=sim_fn.embed(wav.numpy(), sr)[0] if sim_fn is not None else None))
                 n += 1
+            if sim_fn is not None and getattr(cfg, "sim_reference_floor", False) and n:
+                speaker_refs = refs[first_ref:]
+                target, ceiling = sim_fn.reference_target([ref["ecapa"] for ref in speaker_refs])
+                for ref in speaker_refs:
+                    ref.update(ecapa=target, sim_ceiling=ceiling)
+                print(f"[grpo] ECAPA {s}: {n} references, similarity reward saturates at {ceiling.item():.4f}")
     ref_rows = {r["row"] for r in refs}
     rows = [i for i in range(len(df)) if i not in ref_rows]   # a reference clip is never also a prompt
     if score_asr:
@@ -402,7 +411,7 @@ def train_grpo(cfg, asr=None):
         trace(it, group, "start ECAPA")
         # ECAPA scores the whole group, but its activation memory scales with batch size.
         sim = np.concatenate([
-            sim_fn(wav[offset:offset + 8], sr, pr["ref"]["ecapa"])
+            sim_fn(wav[offset:offset + 8], sr, pr["ref"]["ecapa"], pr["ref"].get("sim_ceiling"))
             for offset in range(0, len(wav), 8)
         ]) if sim_fn is not None else np.zeros(len(wav))
         trace(it, group, "start DNSMOS")

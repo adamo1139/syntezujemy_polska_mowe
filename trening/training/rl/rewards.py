@@ -67,14 +67,28 @@ class SpeakerSim:
     @torch.no_grad()
     def embed(self, wav, sr):
         """[T] or [B, T] audio -> [B, 192] unit-norm embeddings."""
-        w = _to_16k(wav, sr, kaiser=True)
+        w = _to_16k(torch.as_tensor(wav, device=self.device), sr, kaiser=True)
         e = self.model.encode_batch(w.to(self.device)).reshape(w.shape[0], -1)
         return torch.nn.functional.normalize(e, dim=-1)
 
-    def __call__(self, wavs, sr, ref_emb):
+    @staticmethod
+    def reference_target(embeddings):
+        """Centroid and leave-one-out lower-quartile cosine for one speaker."""
+        if len(embeddings) < 4:
+            raise ValueError("Similarity calibration requires at least four reference clips per speaker")
+        vectors = torch.stack(embeddings).float()
+        total = vectors.sum(dim=0)
+        others = torch.nn.functional.normalize(total - vectors, dim=-1)
+        agreement = (vectors * others).sum(dim=-1)
+        return torch.nn.functional.normalize(total, dim=0), torch.quantile(agreement, 0.25)
+
+    def __call__(self, wavs, sr, ref_emb, ceiling=None):
         """Cosine of each of `wavs` ([T] or [B, T]) to the unit-norm reference embedding. Returns [B]."""
         ref_emb = ref_emb.to(self.device)
-        return np.array([float(e @ ref_emb) for e in self.embed(wavs, sr)])
+        scores = self.embed(wavs, sr) @ ref_emb
+        if ceiling is not None:
+            scores = scores.clamp(max=ceiling)
+        return scores.float().cpu().numpy()
 
 
 class DNSMOS:

@@ -52,6 +52,7 @@ def main():
     p.add_argument("--rollout_bs", type=int, help="maximum samples per sampler call")
     p.add_argument("--decode_bs", type=int, default=2, help="latents per AE decode (memory only)")
     # rewards (Sec 2.3, Eq. 12)
+    p.add_argument("--sim_reference_floor", action="store_true", help="Reward similarity up to the lower quartile of same-speaker reference agreement")
     p.add_argument("--w_sim", type=float, default=1.0)
     p.add_argument("--w_asr", type=float, default=1.0)
     p.add_argument("--w_mos", type=float, default=0.4)
