@@ -266,6 +266,9 @@ def train_grpo(cfg, asr=None):
         quality_models.append(("distill_mos", w_distill_mos, DistillMOS(cfg.score_device or cfg.device)))
     if w_sheet_mos:
         quality_models.append(("sheet_mos", w_sheet_mos, SheetMOS(cfg.score_device or cfg.device)))
+    if getattr(cfg, "w_utmosv2", 0.0):
+        from training.rl.utmosv2_cuda import UTMOSv2
+        quality_models.append(("utmosv2", cfg.w_utmosv2, UTMOSv2(cfg.score_device or cfg.device)))
     if w_proxymos:
         quality_models.append(("proxymos", w_proxymos, ProxyMOS(cfg.score_device or cfg.device)))
     rng = random.Random(cfg.seed)                             # the reference pool and hard cases: fixed by the seed

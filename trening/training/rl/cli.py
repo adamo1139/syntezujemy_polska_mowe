@@ -56,6 +56,7 @@ def main():
     p.add_argument("--w_asr", type=float, default=1.0)
     p.add_argument("--w_mos", type=float, default=0.4)
     p.add_argument("--w_utmos", type=float, default=0.0, help="UTMOS22 strong reward weight")
+    p.add_argument("--w_utmosv2", type=float, default=0.0, help="UTMOSv2 fusion_stage3 reward weight (CUDA)")
     p.add_argument("--w_distill_mos", type=float, default=0.0, help="Distill-MOS reward weight (CUDA)")
     p.add_argument("--w_sheet_mos", type=float, default=0.0, help="SHEET BVCC WavLM Large reward weight (CUDA)")
     p.add_argument("--w_proxymos", type=float, default=0.0, help="ProxyMOS reward weight (CUDA)")
