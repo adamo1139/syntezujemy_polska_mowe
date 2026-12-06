@@ -160,7 +160,7 @@ def init_wandb_for_ranks(cfg, start, rank, world, device):
 def train_grpo(cfg, asr=None):
     """cfg: the CLI namespace (cli.py). asr: optional (wav, sr, target_text, lang) -> error rate in [0, 1];
     default Parakeet Ultra WER against the CSV's `asr_text_col` (one Parakeet runtime per scoring worker)."""
-    from training.rl.rewards import DNSMOS, DistillMOS, ParakeetASR, ProxyMOS, SheetMOS, SpeakerSim, UTMOS22
+    from training.rl.rewards import DNSMOS, DistillMOS, ParakeetASR, ProxyMOS, SheetMOS, SpeakerSim, UTMOS22, clipped_noise_burst
 
     dev = torch.device(cfg.device)
     world = dist.get_world_size() if dist.is_initialized() else 1
@@ -424,6 +424,12 @@ def train_grpo(cfg, asr=None):
                 model.score_group(wav[i:i + quality_bs], sr) for i in range(0, len(wav), quality_bs)
             ]))
         trace(it, group, "scores ready")
+        if cfg.w_noise_burst:
+            bursts = []
+            for i in range(0, len(wav), quality_bs):
+                batch = torch.as_tensor(wav[i:i + quality_bs], device=scoring_device)
+                bursts.append(clipped_noise_burst(batch, sr).cpu().numpy())
+            extra_scores.append(np.concatenate(bursts))
         if fixed_sim_scale:
             # sim already saturates at the reference threshold. Gather both quantities
             # because each group may have a different speaker and calibration.
@@ -504,12 +510,16 @@ def train_grpo(cfg, asr=None):
         sim_penalty = None
         if fixed_sim_scale:
             *quality_scores, sim_deficit, sim_penalty = quality_scores
+        fixed_reward = 0.0
+        if cfg.w_noise_burst:
+            *quality_scores, burst = quality_scores
+            fixed_reward = -cfg.w_noise_burst * burst
         extra_rewards = [(weight, values) for (_, weight, _), values in zip(quality_models, quality_scores)]
         if w_wer:
             extra_rewards.append((w_wer, -wer))
         err = cer if asr_metric == "cer" else wer
         adv, _ = fg.advantages(sim, err, mos, cfg.w_sim, cfg.w_asr, cfg.w_mos, extra_rewards=extra_rewards,
-                               sim_penalty=sim_penalty)
+                               sim_penalty=sim_penalty, fixed_reward=fixed_reward)
         team, member = divmod(rank, ranks_per_prompt)
         team_adv = adv.reshape(teams, n_groups, cfg.G)[team]
         rank_adv = team_adv[:, member * local_g:(member + 1) * local_g]
@@ -554,6 +564,8 @@ def train_grpo(cfg, asr=None):
             below = sim_deficit > 0
             rec["sim_below_fraction"] = float(below.mean())
             rec["sim_mean_deficit_below"] = float(sim_deficit[below].mean()) if below.any() else 0.0
+        if cfg.w_noise_burst:
+            rec.update(noise_burst_mean=float(burst.mean()), noise_burst_fraction=float((burst > 0).mean()))
         if mos_fn is not None:
             rec["mos"] = float(mos.mean())
         for (name, _, _), values in zip(quality_models, quality_scores):

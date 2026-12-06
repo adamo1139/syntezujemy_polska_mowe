@@ -55,6 +55,7 @@ def main():
     p.add_argument("--sim_reference_floor", action="store_true", help="Reward similarity up to the lower quartile of same-speaker reference agreement")
     p.add_argument("--sim_fixed_scale", action="store_true",
                    help="Use a one-sided similarity penalty scaled by same-speaker reference spread (implies --sim_reference_floor)")
+    p.add_argument("--w_noise_burst", type=float, default=0.0, help="Fixed penalty for clipped high-frequency bursts at 48 kHz")
     p.add_argument("--w_sim", type=float, default=1.0)
     p.add_argument("--w_asr", type=float, default=1.0)
     p.add_argument("--w_mos", type=float, default=0.4)
@@ -84,6 +85,8 @@ def main():
     args = p.parse_args()
     if args.w_wer < 0 or (args.w_wer and args.asr_metric != "cer"):
         p.error("--w_wer must be nonnegative and requires --asr_metric cer when enabled")
+    if not args.w_noise_burst >= 0:
+        p.error("--w_noise_burst must be nonnegative")
     if args.quality_bs < 1:
         p.error("--quality_bs must be positive")
     if args.save_every < 1 or (args.save_state_every is not None and args.save_state_every < 1):

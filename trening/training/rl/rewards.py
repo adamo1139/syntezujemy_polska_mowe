@@ -91,6 +91,27 @@ class SpeakerSim:
         return scores.float().cpu().numpy()
 
 
+@torch.no_grad()
+def clipped_noise_burst(wavs, sr):
+    """Worst coincident clipping and transient 16–24 kHz energy, in [0, 1] per clip."""
+    if sr != 48000:
+        raise ValueError("Clipped noise burst calibration requires 48 kHz audio")
+    frame, hop = 960, 240  # 20 ms frames, every 5 ms
+    x = torch.nn.functional.pad(wavs.float(), (frame // 2, frame // 2))
+    frames = x.unfold(-1, frame, hop)
+    clipped = (frames.abs() >= 32767 / 32768).float().mean(-1)
+    window = torch.hann_window(frame, device=x.device)
+    spectrum = torch.fft.rfft(frames.clamp(-1, 1) * window)
+    power = spectrum[..., 320:].abs().square().sum(-1) / window.sum().square()
+    db = 10 * power.clamp_min(1e-14).log10()
+    # Median over +/- 250 ms retains the local background around a brief burst.
+    background = torch.nn.functional.pad(db, (50, 50), mode="replicate").unfold(-1, 101, 1).median(-1).values
+    level = ((db + 35) / 15).clamp(0, 1)
+    rise = ((db - background - 12) / 18).clamp(0, 1)
+    clipping = ((clipped - 0.01) / 0.14).clamp(0, 1)
+    return (level * rise * clipping).amax(-1)
+
+
 class DNSMOS:
     """P.835 OVRL from the speechmos model, on the local scoring device."""
 
