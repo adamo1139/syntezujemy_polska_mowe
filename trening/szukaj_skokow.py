@@ -3,6 +3,7 @@ import argparse
 import csv
 import copy
 import fcntl
+import hashlib
 import json
 import os
 from functools import lru_cache
@@ -30,6 +31,25 @@ def input_identity(path):
     return [str(path.resolve()), stat.st_size, stat.st_mtime_ns]
 
 
+def rollout_seeds(job, batch, start, randomize):
+    positions = range(job * batch, (job + 1) * batch)
+    if not randomize:
+        return range(start + positions.start, start + positions.stop)
+    if positions.stop > 2**32:
+        raise ValueError("Random seed space exhausted")
+    # Keyed Feistel permutation: distinct 32-bit seeds across all GPUs and restarts.
+    key = hashlib.sha256(str(start).encode()).digest()
+    seeds = []
+    for pos in positions:
+        left, right = divmod(pos, 65536)
+        for rnd in range(6):
+            data = bytes([rnd]) + right.to_bytes(2, "big")
+            digest = hashlib.blake2s(data, key=key, digest_size=2).digest()
+            left, right = right, left ^ int.from_bytes(digest, "big")
+        seeds.append((left << 16) | right)
+    return seeds
+
+
 class Renderer:
     def __init__(self, args, device):
         cfg = json.loads(args.config.read_text())
@@ -44,7 +64,7 @@ class Renderer:
         self.te, re, vf, uc, self.dp, enc, dec, mel, _ = syn.build_models(
             ttl, cfg["ae"], 48000, torch.device("cpu"), dp_ckpt_path=str(args.dp), dp_cfg=cfg["dp"])
         dec = syn.wczytaj_kodek(args.ae, enc, dec, "cpu")
-        self.decoders = [("wsm", dec.to(device).eval())]
+        self.decoders = [("combined" if args.ae.resolve() == args.ckpt.resolve() else "wsm", dec.to(device).eval())]
         if args.second_decoder:
             ck = torch.load(args.second_decoder, weights_only=True, map_location="cpu", mmap=True)
             other = LatentDecoder1D(ck["ae_config"]["decoder"])
@@ -75,10 +95,10 @@ class Renderer:
         dur = self.dp(ids, text_mask=tm, style_dp=self.dpstyle, return_log=True).exp()
         return self.te(ids, self.style, text_mask=tm).to(self.device), tm.to(self.device), dur
 
-    def generate(self, n, first, batch):
+    def generate(self, n, seeds):
         h, tm, duration = self.condition(n)
         samples = []
-        for seed in range(first, first + batch):
+        for seed in seeds:
             torch.default_generator.manual_seed(seed)
             x, mask = sample_noisy_latent(duration, 48000, 512, self.factor, self.channels, "cpu")
             samples.append(x)
@@ -93,7 +113,7 @@ def committed_count(out):
     return sum(1 for _ in out.glob("rank_*/p*.pt"))
 
 
-def save_hits(folder, renderer, n, first, latent, target, cutoff):
+def save_hits(folder, renderer, n, seeds, latent, target, cutoff):
     found = 0
     best = {}
     for label, decoder in renderer.decoders:
@@ -116,7 +136,7 @@ def save_hits(folder, renderer, n, first, latent, target, cutoff):
             for i, (score, center, peak, label, wave) in sorted(best.items()):
                 if total + found >= target:
                     break
-                seed = first + i
+                seed = seeds[i]
                 stem = f"p{n:02}_s{seed}"
                 path = folder / (stem + ".pt")
                 if path.exists():
@@ -144,6 +164,8 @@ def mine(args):
                      ae=input_identity(args.ae), second=input_identity(args.second_decoder) if args.second_decoder else None,
                      config=input_identity(args.config), stats=input_identity(args.stats),
                      dp=input_identity(args.dp), ref=input_identity(args.ref))
+        if args.random_seeds:
+            ident["random_seeds"] = True
         settings = folder / "settings.json"
         if settings.exists() and json.loads(settings.read_text()) != ident:
             raise ValueError(f"Different run settings in {folder}; use a fresh --out")
@@ -167,10 +189,10 @@ def mine(args):
                 n = frequent[(2 * cycle + position - 1) % len(frequent)]
             else:
                 n = 1 + cycle % len(renderer.texts)
-            first = args.start_seed + job * args.batch
-            z = renderer.generate(n, first, args.batch)
+            seeds = rollout_seeds(job, args.batch, args.start_seed, args.random_seeds)
+            z = renderer.generate(n, seeds)
             for i in range(0, len(z), args.decode_bs):
-                added = save_hits(folder, renderer, n, first+i, z[i:i+args.decode_bs],
+                added = save_hits(folder, renderer, n, seeds[i:i+args.decode_bs], z[i:i+args.decode_bs],
                                   args.target, args.min_score)
                 count += added
                 if added:
@@ -221,6 +243,7 @@ if __name__ == "__main__":
     p.add_argument("--resume", action="store_true", help="Reuse saved mining inputs and parameters from --out")
     p.add_argument("--merge", action="store_true")
     p.add_argument("--target", type=int, default=500)
+    p.add_argument("--random_seeds", action="store_true", help="Permute rollout seeds without replacement, keyed by --start_seed")
     p.add_argument("--start_seed", type=int, default=1000000)
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--decode_bs", type=int, default=4)
@@ -246,6 +269,7 @@ if __name__ == "__main__":
         for key in ("ckpt", "ae", "dp", "stats", "config", "ref"):
             setattr(args, key, Path(saved[key][0]))
         args.second_decoder = Path(saved["second"][0]) if saved["second"] else None
+        args.random_seeds = saved.get("random_seeds", False)
         args.start_seed = saved["start"]
         for key in ("batch", "decode_bs", "target", "min_score"):
             setattr(args, key, saved[key])
