@@ -56,10 +56,12 @@ def training_texts(path, eval_phrases):
     unique = {}
     with path.open(encoding="utf-8-sig", newline="") as src:
         rows = csv.DictReader(src)
-        if "text" not in (rows.fieldnames or []):
-            raise ValueError(f"{path}: missing text column")
+        fields = rows.fieldnames or []
+        column = next((name for name in ("whisper_phonemes", "text") if name in fields), None)
+        if column is None:
+            raise ValueError(f"{path}: expected whisper_phonemes or text, found {fields}")
         for row in rows:
-            text = (row["text"] or "").strip()
+            text = (row[column] or "").strip()
             if text and text not in unique and syn.normalize_text(text) not in excluded:
                 unique[text] = None
     if not unique:
