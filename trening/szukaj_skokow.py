@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import random
 from functools import lru_cache
 from pathlib import Path
 
@@ -50,10 +51,27 @@ def rollout_seeds(job, batch, start, randomize):
     return seeds
 
 
+def training_texts(path, eval_phrases):
+    excluded = {syn.normalize_text(text) for text in eval_phrases}
+    unique = {}
+    with path.open(encoding="utf-8-sig", newline="") as src:
+        rows = csv.DictReader(src)
+        if "text" not in (rows.fieldnames or []):
+            raise ValueError(f"{path}: missing text column")
+        for row in rows:
+            text = (row["text"] or "").strip()
+            if text and text not in unique and syn.normalize_text(text) not in excluded:
+                unique[text] = None
+    if not unique:
+        raise ValueError(f"{path}: no training prompts")
+    return list(unique)
+
+
 class Renderer:
     def __init__(self, args, device):
         cfg = json.loads(args.config.read_text())
-        self.texts = cfg["eval_phrases"]
+        self.texts = (training_texts(args.prompt_csv, cfg["eval_phrases"])
+                      if args.prompt_csv else cfg["eval_phrases"])
         self.lang_tags = cfg.get("lang_tags", False)
         ttl = cfg["ttl"]
         self.factor = ttl["chunk_compress_factor"]
@@ -164,6 +182,8 @@ def mine(args):
                      ae=input_identity(args.ae), second=input_identity(args.second_decoder) if args.second_decoder else None,
                      config=input_identity(args.config), stats=input_identity(args.stats),
                      dp=input_identity(args.dp), ref=input_identity(args.ref))
+        if args.prompt_csv:
+            ident["prompt_csv"] = input_identity(args.prompt_csv)
         if args.random_seeds:
             ident["random_seeds"] = True
         settings = folder / "settings.json"
@@ -182,10 +202,16 @@ def mine(args):
         block = json.loads(progress.read_text())["next"] if progress.exists() else 0
         # Bias prompt selection, never the seed or the Gaussian draw.
         frequent = [n for n in (8, 22, 20, 9, 5) if n <= len(renderer.texts)]
+        if args.prompt_csv:
+            order = list(range(1, len(renderer.texts) + 1))
+            random.Random(args.start_seed).shuffle(order)
+            print(f"GPU {rank}: {len(order)} distinct training texts", flush=True)
         while total < args.target:
             job = block * world + rank
             cycle, position = divmod(job, 3)
-            if position and frequent:
+            if args.prompt_csv:
+                n = order[job % len(order)]
+            elif position and frequent:
                 n = frequent[(2 * cycle + position - 1) % len(frequent)]
             else:
                 n = 1 + cycle % len(renderer.texts)
@@ -248,6 +274,7 @@ if __name__ == "__main__":
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--decode_bs", type=int, default=4)
     p.add_argument("--min_score", type=float, default=.1)
+    p.add_argument("--prompt_csv", type=Path, help="Mine distinct texts from the training CSV instead of eval phrases")
     p.add_argument("--config", type=Path, default="config/polski_100m_kontynuacja.json")
     p.add_argument("--dp", type=Path, default="../modele/dp_v3/duration_predictor_wsm.pt")
     p.add_argument("--stats", type=Path, default="../modele/stats.pt")
@@ -268,6 +295,7 @@ if __name__ == "__main__":
             p.error(f"Resume with {saved['world']} workers")
         for key in ("ckpt", "ae", "dp", "stats", "config", "ref"):
             setattr(args, key, Path(saved[key][0]))
+        args.prompt_csv = Path(saved["prompt_csv"][0]) if "prompt_csv" in saved else None
         args.second_decoder = Path(saved["second"][0]) if saved["second"] else None
         args.random_seeds = saved.get("random_seeds", False)
         args.start_seed = saved["start"]
