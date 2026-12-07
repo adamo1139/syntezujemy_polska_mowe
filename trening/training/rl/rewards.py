@@ -92,8 +92,8 @@ class SpeakerSim:
 
 
 @torch.no_grad()
-def clipped_noise_burst(wavs, sr):
-    """Worst coincident clipping and transient 16–24 kHz energy, in [0, 1] per clip."""
+def clipped_noise_burst_frames(wavs, sr):
+    """Coincident clipping and transient high-frequency energy per 5 ms frame."""
     if sr != 48000:
         raise ValueError("Clipped noise burst calibration requires 48 kHz audio")
     frame, hop = 960, 240  # 20 ms frames, every 5 ms
@@ -109,7 +109,12 @@ def clipped_noise_burst(wavs, sr):
     level = ((db + 35) / 15).clamp(0, 1)
     rise = ((db - background - 12) / 18).clamp(0, 1)
     clipping = ((clipped - 0.01) / 0.14).clamp(0, 1)
-    return (level * rise * clipping).amax(-1)
+    return level * rise * clipping
+
+
+def clipped_noise_burst(wavs, sr):
+    """Worst coincident clipping and transient 16–24 kHz energy, in [0, 1] per clip."""
+    return clipped_noise_burst_frames(wavs, sr).amax(-1)
 
 
 class DNSMOS:

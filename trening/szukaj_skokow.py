@@ -1,0 +1,228 @@
+"""Mine independent GRPO T2L rollouts on one host. Run with torchrun, then merge."""
+import argparse
+import csv
+import copy
+import fcntl
+import json
+import os
+from functools import lru_cache
+from pathlib import Path
+
+import soundfile as sf
+import torch
+
+import syntezuj as syn
+from bluecodec.autoencoder.latent_decoder import LatentDecoder1D
+from training.rl.flow_grpo import vf_cond
+from training.rl.rewards import clipped_noise_burst_frames
+from training.t2l.sampling import sample_noisy_latent
+from training.utils import decompress_latents
+
+
+def atomic_json(path, obj):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False))
+    tmp.replace(path)
+
+
+def input_identity(path):
+    stat = path.stat()
+    return [str(path.resolve()), stat.st_size, stat.st_mtime_ns]
+
+
+class Renderer:
+    def __init__(self, args, device):
+        cfg = json.loads(args.config.read_text())
+        self.texts = cfg["eval_phrases"]
+        self.lang_tags = cfg.get("lang_tags", False)
+        ttl = cfg["ttl"]
+        self.factor = ttl["chunk_compress_factor"]
+        self.channels = ttl["latent_dim"]
+        self.scale = ttl["normalizer"]["scale"]
+        self.device = device
+        syn.set_audio_format(48000, 512)
+        self.te, re, vf, uc, self.dp, enc, dec, mel, _ = syn.build_models(
+            ttl, cfg["ae"], 48000, torch.device("cpu"), dp_ckpt_path=str(args.dp), dp_cfg=cfg["dp"])
+        dec = syn.wczytaj_kodek(args.ae, enc, dec, "cpu")
+        self.decoders = [("wsm", dec.to(device).eval())]
+        if args.second_decoder:
+            ck = torch.load(args.second_decoder, weights_only=True, map_location="cpu", mmap=True)
+            other = LatentDecoder1D(ck["ae_config"]["decoder"])
+            other.load_state_dict(ck["decoder"])
+            self.decoders.append(("second", other.to(device).eval()))
+        syn.wczytaj_t2l(args.ckpt, self.te, re, vf, uc)
+        # VF and TE share a style key; keep an independent CPU text encoder.
+        self.te = copy.deepcopy(self.te)
+        self.vf = vf.to(device).eval()
+        stats = torch.load(args.stats, weights_only=True, map_location="cpu")
+        mean, std = (stats[k].reshape(1, -1, 1) for k in ("mean", "std"))
+        ref, sr = sf.read(args.ref, dtype="float32", always_2d=True)
+        wave = syn.codec_pcm16_mono(torch.from_numpy(ref), sr, 48000)[None]
+        z = (syn.compress_latents(enc(mel(wave)), factor=self.factor) - mean) / std * self.scale
+        z, mask = syn.build_reference_only(z, torch.tensor([z.size(-1)]), "cpu", max_frames=256)
+        self.style = re(z, mask=mask)
+        self.dpstyle = self.dp.ref_encoder(z, mask=mask).reshape(1, 8, 16)
+        self.gpu_style = self.style.to(device)
+        self.mean, self.std = mean.to(device), std.to(device)
+
+    @lru_cache(maxsize=64)
+    def condition(self, n):
+        ids = syn.text_to_indices_multilang(syn.normalize_text(self.texts[n-1]), base_lang="pl")
+        if self.lang_tags:
+            ids = syn.wrap_lang_tags(ids, "pl")
+        ids = torch.tensor(ids)[None]
+        tm = torch.ones(1, 1, ids.size(1))
+        dur = self.dp(ids, text_mask=tm, style_dp=self.dpstyle, return_log=True).exp()
+        return self.te(ids, self.style, text_mask=tm).to(self.device), tm.to(self.device), dur
+
+    def generate(self, n, first, batch):
+        h, tm, duration = self.condition(n)
+        samples = []
+        for seed in range(first, first + batch):
+            torch.default_generator.manual_seed(seed)
+            x, mask = sample_noisy_latent(duration, 48000, 512, self.factor, self.channels, "cpu")
+            samples.append(x)
+        x, mask = torch.cat(samples).to(self.device), mask.to(self.device)
+        for i in range(16):
+            v = vf_cond(self.vf, x * mask, h, self.gpu_style, mask, tm, i / 16)
+            x = (x + v * mask / 16) * mask
+        return decompress_latents(x / self.scale * self.std + self.mean, self.factor, self.channels)
+
+
+def save_hits(folder, renderer, n, first, latent, quota, cutoff):
+    found = 0
+    best = {}
+    for label, decoder in renderer.decoders:
+        raw = decoder(latent).flatten(1)
+        pcm = (raw * 32768).floor().clamp(-32768, 32767) / 32768
+        scores, frames = clipped_noise_burst_frames(pcm, 48000).max(-1)
+        for i in torch.where(scores >= cutoff)[0].tolist():
+            center = int(frames[i]) * 240
+            raw_peak = float(raw[i, max(0, center-480):center+480].abs().max())
+            if raw_peak < 1.5:
+                continue
+            score = float(scores[i])
+            if i not in best or score > best[i][0]:
+                best[i] = (score, center, raw_peak, label, pcm[i].cpu().numpy())
+    for i, (score, center, peak, label, wave) in sorted(best.items()):
+        seed = first + i
+        stem = f"p{n:02}_s{seed}"
+        path = folder / (stem + ".pt")
+        if path.exists():
+            continue
+        case = dict(prompt=n, text=renderer.texts[n-1], seed=seed, center=center, score=score,
+                    raw_peak=peak, decoder=label, latent=latent[i:i+1].cpu().contiguous().clone())
+        sf.write(folder / (stem + ".flac"), wave, 48000, subtype="PCM_16")
+        torch.save(case, path.with_suffix(".tmp"))
+        path.with_suffix(".tmp").replace(path)
+        found += 1
+        if found == quota:
+            break
+    return found
+
+
+def mine(args):
+    rank = int(os.environ.get("LOCAL_RANK", 0))
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    if args.target < world or world != int(os.environ.get("LOCAL_WORLD_SIZE", world)):
+        raise ValueError("Use one host and target >= number of GPUs")
+    folder = args.out / f"rank_{rank:02}"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        ident = dict(version=1, world=world, target=args.target, batch=args.batch, decode_bs=args.decode_bs,
+                     start=args.start_seed, min_score=args.min_score, ckpt=input_identity(args.ckpt),
+                     ae=input_identity(args.ae), second=input_identity(args.second_decoder) if args.second_decoder else None,
+                     config=input_identity(args.config), stats=input_identity(args.stats),
+                     dp=input_identity(args.dp), ref=input_identity(args.ref))
+        settings = folder / "settings.json"
+        if settings.exists() and json.loads(settings.read_text()) != ident:
+            raise ValueError(f"Different run settings in {folder}; use a fresh --out")
+        atomic_json(settings, ident)
+        quota = args.target // world + (rank < args.target % world)
+        count = sum(1 for _ in folder.glob("p*.pt"))
+        if count >= quota:
+            return
+        torch.cuda.set_device(rank)
+        torch.set_float32_matmul_precision("high")
+        renderer = Renderer(args, torch.device("cuda", rank))
+        progress = folder / "progress.json"
+        block = json.loads(progress.read_text())["next"] if progress.exists() else 0
+        # Bias prompt selection, never the seed or the Gaussian draw.
+        frequent = [n for n in (8, 22, 20, 9, 5) if n <= len(renderer.texts)]
+        while count < quota:
+            job = block * world + rank
+            cycle, position = divmod(job, 3)
+            if position and frequent:
+                n = frequent[(2 * cycle + position - 1) % len(frequent)]
+            else:
+                n = 1 + cycle % len(renderer.texts)
+            first = args.start_seed + job * args.batch
+            z = renderer.generate(n, first, args.batch)
+            for i in range(0, len(z), args.decode_bs):
+                count += save_hits(folder, renderer, n, first+i, z[i:i+args.decode_bs],
+                                   quota-count, args.min_score)
+                if count >= quota:
+                    break
+            block += 1
+            if block % 16 == 0 or count >= quota:
+                atomic_json(progress, {"next": block, "confirmed": count})
+            if block % 128 == 0 or count >= quota:
+                print(f"GPU {rank}: {count}/{quota} confirmed, {block*args.batch} generated", flush=True)
+
+
+def merge(args):
+    folders = sorted(args.out.glob("rank_*"))
+    settings = [json.loads((d/"settings.json").read_text()) for d in folders]
+    if not settings or len(settings) != settings[0]["world"] or any(s != settings[0] for s in settings):
+        raise ValueError("Missing or incompatible mining shards")
+    expected = settings[0]["target"]
+    val = torch.load(args.val_bank, weights_only=True, map_location="cpu")["val"]
+    holdout = {(r["prompt"], r["seed"]) for r in val}
+    train, seen = [], set()
+    for folder in folders:
+        for path in sorted(folder.glob("p*.pt")):
+            case = torch.load(path, weights_only=True, map_location="cpu")
+            key = case["prompt"], case["seed"]
+            if case["seed"] in seen or key in holdout or not path.with_suffix(".flac").is_file():
+                raise ValueError(f"Duplicate, validation leak, or missing audio: {path}")
+            seen.add(case["seed"])
+            case["audio"] = str(path.with_suffix(".flac").relative_to(args.out))
+            train.append(case)
+    if len(train) != expected:
+        raise ValueError(f"Found {len(train)} events; expected {expected}")
+    path = args.out/"burst_latents.pt"
+    torch.save({"train": train, "val": val}, path.with_suffix(".tmp"))
+    path.with_suffix(".tmp").replace(path)
+    with (args.out/"events.csv").open("w") as f:
+        writer = csv.DictWriter(f, fieldnames=[k for k in train[0] if k != "latent"], extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(train)
+    print(f"{path}: {len(train)} independent events, {len(val)} held-out cases")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--merge", action="store_true")
+    p.add_argument("--target", type=int, default=500)
+    p.add_argument("--start_seed", type=int, default=1000000)
+    p.add_argument("--batch", type=int, default=16)
+    p.add_argument("--decode_bs", type=int, default=4)
+    p.add_argument("--min_score", type=float, default=.1)
+    p.add_argument("--config", type=Path, default="config/polski_100m_kontynuacja.json")
+    p.add_argument("--dp", type=Path, default="../modele/dp_v3/duration_predictor_wsm.pt")
+    p.add_argument("--stats", type=Path, default="../modele/stats.pt")
+    p.add_argument("--ref", type=Path, default="../glosy/poziomka_dluga.wav")
+    p.add_argument("--val_bank", type=Path, default="probki/grpo10000_burst_latents.pt")
+    p.add_argument("--ckpt", type=Path)
+    p.add_argument("--ae", type=Path)
+    p.add_argument("--second_decoder", type=Path)
+    args = p.parse_args()
+    if args.merge:
+        merge(args)
+    else:
+        if not args.ckpt or not args.ae or min(args.batch,args.decode_bs,args.target)<=0 or not 0<args.min_score<=1 or args.start_seed<0:
+            p.error("Supply --ckpt, --ae and positive sizes; --min_score must be in (0,1]")
+        with torch.inference_mode():
+            mine(args)
