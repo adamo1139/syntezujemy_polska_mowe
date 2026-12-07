@@ -25,7 +25,7 @@ from torch.utils.data.distributed import DistributedSampler
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
 from training.latent_cycle import latent_cycle_loss
-from training.noise_burst import evaluate_latent_bursts, latent_burst_loss, noise_burst_loss
+from training.noise_burst import evaluate_latent_bursts, latent_burst_loss, noise_burst_loss, replay_schedule
 import torch.distributed as dist
 
 from dataset import TTSDataset, collate_fn, collate_fn_edge, collate_opus, decoder_input
@@ -789,6 +789,7 @@ def main():
                         help='Waga dopasowania cech WavLM (średnie L1 po warstwach, wyjście vs cel); 0 = wyłączone')
     parser.add_argument('--slm_partia', type=int, default=16, help='Ile klipów porcji idzie przez WavLM (pamięć)')
     parser.add_argument('--latent_cycle_w', type=float, default=0.0, help='Weight of decoder-to-frozen-encoder latent L1 reconstruction')
+    parser.add_argument('--burst_refresh_every', type=int, default=0, help='Rescore the training bank and prioritize active triggers every N steps')
     parser.add_argument('--burst_latents', help='T2L burst replay bank with disjoint train and val cases')
     parser.add_argument('--noise_burst_w', type=float, default=0.0,
                         help='Weight of the target-relative peak 16–24 kHz excess per clip (48 kHz)')
@@ -849,6 +850,10 @@ def main():
         parser.error("--noise_burst_w requires 48 kHz")
     if not math.isfinite(args.latent_cycle_w) or args.latent_cycle_w < 0 or (args.latent_cycle_w and not args.decoder_only):
         parser.error("--latent_cycle_w must be finite and nonnegative; enabling it requires --decoder_only")
+    schedule = []
+    refresh_step = None
+    if args.burst_refresh_every < 0 or (args.burst_refresh_every and not args.burst_latents):
+        parser.error("--burst_refresh_every requires a replay bank and a nonnegative interval")
     replay = None
     if args.burst_latents:
         if not args.decoder_only or not args.noise_burst_w:
@@ -1191,6 +1196,15 @@ def main():
             replay_case = None
             if replay is not None:
                 index = (step + dist.get_rank()) % len(replay["train"])
+                if args.burst_refresh_every:
+                    if refresh_step is None or step - refresh_step >= args.burst_refresh_every:
+                        schedule, active = replay_schedule(_mod(decoder), replay["train"], device,
+                                                           args.burst_refresh_every, args.seed + step)
+                        refresh_step = step
+                        if args.local_rank == 0:
+                            log_scalar("Replay/active_cases", active, step)
+                            log_scalar("Replay/bank_size", len(replay["train"]), step)
+                    index = schedule[step - refresh_step]
                 replay_case = replay["train"][index]
             result = train_step(batch, encoder, decoder, mpd, mrd, mel_transform_input, mel_transforms_loss, opt_g, opt_d, device, crop_len, logger,
                                 update_discriminator=(step > args.d_warmup), recon_only=(0 < args.d_warmup and step <= args.d_warmup),

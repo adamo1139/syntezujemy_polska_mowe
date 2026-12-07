@@ -42,3 +42,32 @@ def evaluate_latent_bursts(decoder, cases, device):
         pcm = (wave * 32768).floor().clamp(-32768, 32767) / 32768
         detections.append(clipped_noise_burst(pcm, 48000).amax() > 0)
     return torch.stack(losses).mean().item(), torch.stack(detections).sum().item()
+
+
+@torch.no_grad()
+def replay_schedule(decoder, cases, device, interval, seed):
+    """Shard scoring across ranks; sample a mixture of uniform and active cases."""
+    import torch.distributed as dist
+
+    rank, world = dist.get_rank(), dist.get_world_size()
+    scores = torch.zeros(len(cases), device=device)
+    modes = [(module, module.training) for module in decoder.modules()]
+    decoder.eval()
+    try:
+        for i in range(rank, len(cases), world):
+            case = cases[i]
+            scores[i] = latent_burst_loss(decoder(case["latent"].to(device)), case["center"])
+    finally:
+        for module, training in modes:
+            module.training = training
+    dist.all_reduce(scores)
+    scores = scores.cpu()
+    if not scores.isfinite().all():
+        raise FloatingPointError("Nonfinite latent replay scores")
+    active = scores > 0
+    weights = torch.full_like(scores, 1 / len(cases))
+    if active.any():
+        weights += active.float() / active.sum()
+    generator = torch.Generator().manual_seed(seed)
+    indices = torch.multinomial(weights, interval * world, replacement=True, generator=generator)
+    return indices.view(interval, world)[:, rank].tolist(), int(active.sum())
