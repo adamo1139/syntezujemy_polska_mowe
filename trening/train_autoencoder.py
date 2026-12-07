@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
+from training.latent_cycle import latent_cycle_loss
 from training.noise_burst import evaluate_latent_bursts, latent_burst_loss, noise_burst_loss
 import torch.distributed as dist
 
@@ -158,6 +159,7 @@ class ExtraTerms:
     floor_w: float = 0.0
     floor_db: float = -60.0
     burst_w: float = 0.0
+    latent_cycle_w: float = 0.0
 
 def tail_consistency_loss(encoder, mel_transform, audio, z, lengths, tail_norm):
     """Relative L2 between each clip's last compressed latent frame and the same frame encoded with two extra
@@ -413,6 +415,10 @@ def train_step(batch, encoder, decoder, mpd, mrd, mel_transform_input, mel_trans
     else:
         loss_g_total = lambda_recon * L_recon
     extras = extra_losses(terms or ExtraTerms(), encoder, mel_transform_input, audio, y_hat, z, lengths, mask)
+    cycle_w = terms.latent_cycle_w if terms else 0.0
+    cycle_share = cycle_w / (2 if replay_case is not None else 1)
+    if cycle_w:
+        extras["latent_cycle"] = (cycle_share, latent_cycle_loss(encoder, mel_transform_input, y_hat, z, lengths))
     if slm is not None:
         if slm.w_fm > 0:
             extras["slm_fm"] = (slm.w_fm, sum(F.l1_loss(g.float(), r.float()) for g, r in zip(slm_fake, slm_real)) / len(slm_fake))
@@ -431,15 +437,21 @@ def train_step(batch, encoder, decoder, mpd, mrd, mel_transform_input, mel_trans
         # Match inference BatchNorm on generated latents. Keep gradients and the DDP wrapper.
         decoder.eval()
         try:
-            replay_wave = decoder(replay_case["latent"].to(device))
+            replay_z = replay_case["latent"].to(device)
+            replay_wave = decoder(replay_z)
             replay_loss = latent_burst_loss(replay_wave, replay_case["center"])
             if check_for_nan_inf(replay_loss, "Latent burst loss", logger):
                 raise FloatingPointError("Nonfinite latent burst loss")
-            (terms.burst_w * replay_loss).backward()
+            replay_total = terms.burst_w * replay_loss
+            if cycle_w:
+                cycle = latent_cycle_loss(encoder, mel_transform_input, replay_wave, replay_z)
+                extras["latent_cycle_t2l"] = (cycle_share, cycle.detach())
+                replay_total = replay_total + cycle_share * cycle
+            replay_total.backward()
         finally:
             decoder.train()
         extras["latent_noise_burst"] = (terms.burst_w, replay_loss.detach())
-        loss_g_total = loss_g_total.detach() + terms.burst_w * replay_loss.detach()
+        loss_g_total = loss_g_total.detach() + replay_total.detach()
     if freeze_d:
         for p in d_params: p.requires_grad_(True)
     if prof: prof.mark("generator: wstecz")
@@ -776,6 +788,7 @@ def main():
     parser.add_argument('--slm_fm_w', type=float, default=0.0,
                         help='Waga dopasowania cech WavLM (średnie L1 po warstwach, wyjście vs cel); 0 = wyłączone')
     parser.add_argument('--slm_partia', type=int, default=16, help='Ile klipów porcji idzie przez WavLM (pamięć)')
+    parser.add_argument('--latent_cycle_w', type=float, default=0.0, help='Weight of decoder-to-frozen-encoder latent L1 reconstruction')
     parser.add_argument('--burst_latents', help='T2L burst replay bank with disjoint train and val cases')
     parser.add_argument('--noise_burst_w', type=float, default=0.0,
                         help='Weight of the target-relative peak 16–24 kHz excess per clip (48 kHz)')
@@ -834,6 +847,8 @@ def main():
         parser.error("--noise_burst_w must be finite and nonnegative")
     if args.noise_burst_w and data_cfg['sample_rate'] != 48000:
         parser.error("--noise_burst_w requires 48 kHz")
+    if not math.isfinite(args.latent_cycle_w) or args.latent_cycle_w < 0 or (args.latent_cycle_w and not args.decoder_only):
+        parser.error("--latent_cycle_w must be finite and nonnegative; enabling it requires --decoder_only")
     replay = None
     if args.burst_latents:
         if not args.decoder_only or not args.noise_burst_w:
@@ -1069,7 +1084,8 @@ def main():
                     f"{sum(c.shape[-1] for c in heldout['clips']) / data_cfg['sample_rate'] / 60:.1f} min")
     terms = ExtraTerms(tail_w=args.tail_consistency, hiband_w=args.hiband_w, floor_w=args.floor_w, floor_db=args.floor_db,
                        hiband_bin=round(args.hiband_hz * 2048 / data_cfg['sample_rate']) if args.hiband_hz else 558,
-                       hiband_floor=args.hiband_floor, linie_w=args.linie_w, modulacja_w=args.modulacja_w, burst_w=args.noise_burst_w)
+                       hiband_floor=args.hiband_floor, linie_w=args.linie_w, modulacja_w=args.modulacja_w, burst_w=args.noise_burst_w,
+                       latent_cycle_w=args.latent_cycle_w)
     if args.local_rank == 0 and args.hiband_w > 0:
         logger.info(f"Strata pasma wysokiego: waga {args.hiband_w}, od {terms.hiband_bin * data_cfg['sample_rate'] / 2048:.0f} Hz, "
                     f"podłoga {args.hiband_floor:g}")
