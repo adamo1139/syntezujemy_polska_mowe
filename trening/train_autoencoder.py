@@ -24,7 +24,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
-from training.noise_burst import noise_burst_loss
+from training.noise_burst import evaluate_latent_bursts, latent_burst_loss, noise_burst_loss
 import torch.distributed as dist
 
 from dataset import TTSDataset, collate_fn, collate_fn_edge, collate_opus, decoder_input
@@ -324,7 +324,7 @@ def recon_l1(real, fake, mel_transforms):
 
 def train_step(batch, encoder, decoder, mpd, mrd, mel_transform_input, mel_transforms_loss, opt_g, opt_d, device, crop_len, logger,
                update_discriminator=True, lambda_recon=45.0, recon_full_segment=False, fm_composite=False, encoder_only=False, recon_only=False,
-               terms=None, clip_generator=True, prof=None, slm=None, opt_slm=None):
+               terms=None, clip_generator=True, prof=None, slm=None, opt_slm=None, replay_case=None):
     # recon_only: no adversarial or feature-matching terms for the generator.
     # encoder_only: the frozen decoder stays in the graph, so gradients reach the encoder through it.
     lambda_adv, lambda_fm = 1.0, 0.1
@@ -427,6 +427,19 @@ def train_step(batch, encoder, decoder, mpd, mrd, mel_transform_input, mel_trans
         return None
     opt_g.zero_grad()
     loss_g_total.backward()
+    if replay_case is not None:
+        # Match inference BatchNorm on generated latents. Keep gradients and the DDP wrapper.
+        decoder.eval()
+        try:
+            replay_wave = decoder(replay_case["latent"].to(device))
+            replay_loss = latent_burst_loss(replay_wave, replay_case["center"])
+            if check_for_nan_inf(replay_loss, "Latent burst loss", logger):
+                raise FloatingPointError("Nonfinite latent burst loss")
+            (terms.burst_w * replay_loss).backward()
+        finally:
+            decoder.train()
+        extras["latent_noise_burst"] = (terms.burst_w, replay_loss.detach())
+        loss_g_total = loss_g_total.detach() + terms.burst_w * replay_loss.detach()
     if freeze_d:
         for p in d_params: p.requires_grad_(True)
     if prof: prof.mark("generator: wstecz")
@@ -763,6 +776,7 @@ def main():
     parser.add_argument('--slm_fm_w', type=float, default=0.0,
                         help='Waga dopasowania cech WavLM (średnie L1 po warstwach, wyjście vs cel); 0 = wyłączone')
     parser.add_argument('--slm_partia', type=int, default=16, help='Ile klipów porcji idzie przez WavLM (pamięć)')
+    parser.add_argument('--burst_latents', help='T2L burst replay bank with disjoint train and val cases')
     parser.add_argument('--noise_burst_w', type=float, default=0.0,
                         help='Weight of the target-relative peak 16–24 kHz excess per clip (48 kHz)')
     parser.add_argument('--modulacja_w', type=float, default=0.0,
@@ -820,6 +834,13 @@ def main():
         parser.error("--noise_burst_w must be finite and nonnegative")
     if args.noise_burst_w and data_cfg['sample_rate'] != 48000:
         parser.error("--noise_burst_w requires 48 kHz")
+    replay = None
+    if args.burst_latents:
+        if not args.decoder_only or not args.noise_burst_w:
+            parser.error("--burst_latents requires --decoder_only and positive --noise_burst_w")
+        replay = torch.load(args.burst_latents, weights_only=True, map_location="cpu")
+        if not replay["train"] or not replay["val"]:
+            parser.error("Empty train or val burst replay bank")
     if args.save_every: train_cfg['save_interval'] = args.save_every
     # two-stage recipe switches (config/tts_st3.json); a missing key keeps the default recipe
     recon = "logmel_fullband" if args.recon_logmel_fullband else train_cfg.get('recon', 'linmel_12k')
@@ -1151,11 +1172,15 @@ def main():
                     for g in opt_g.param_groups:
                         if g.get('cialo_dekodera'):
                             g['lr'] = g.get('initial_lr', lr) * (step - args.head_warmup + 1) / max(1, args.body_ramp)
+            replay_case = None
+            if replay is not None:
+                index = (step + dist.get_rank()) % len(replay["train"])
+                replay_case = replay["train"][index]
             result = train_step(batch, encoder, decoder, mpd, mrd, mel_transform_input, mel_transforms_loss, opt_g, opt_d, device, crop_len, logger,
                                 update_discriminator=(step > args.d_warmup), recon_only=(0 < args.d_warmup and step <= args.d_warmup),
                                 recon_full_segment=(recon != 'linmel_12k'),
                                 fm_composite=fm_composite, encoder_only=args.encoder_only, terms=terms, clip_generator=clip_generator, prof=prof,
-                                slm=slm, opt_slm=opt_slm)
+                                slm=slm, opt_slm=opt_slm, replay_case=replay_case)
             if result is None: break
             loss_g, loss_d, loss_mel, extras = result
             if lr_schedule != 'plateau':
@@ -1201,6 +1226,10 @@ def main():
                     _t = time.time()
                     _rec = heldout_recon(_mod(enc_ema), _mod(dec_ema), mel_transform_input, heldout["mel"], heldout["clips"], device)
                     _full = heldout_recon(_mod(enc_ema), _mod(dec_ema), mel_transform_input, heldout["logmel_full"], heldout["clips"], device)
+                    if replay is not None:
+                        burst, hits = evaluate_latent_bursts(_mod(dec_ema), replay["val"], device)
+                        log_scalar("Loss/Heldout_Latent_Burst", burst, step)
+                        log_scalar("Eval/Latent_Burst_Hits", hits, step)
                     if "opus" in heldout:
                         paired = heldout_recon(_mod(enc_ema), _mod(dec_ema), mel_transform_input,
                                                heldout["logmel_full"], heldout["clips"], device, heldout["opus"])
