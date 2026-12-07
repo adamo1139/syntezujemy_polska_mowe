@@ -89,7 +89,11 @@ class Renderer:
         return decompress_latents(x / self.scale * self.std + self.mean, self.factor, self.channels)
 
 
-def save_hits(folder, renderer, n, first, latent, quota, cutoff):
+def committed_count(out):
+    return sum(1 for _ in out.glob("rank_*/p*.pt"))
+
+
+def save_hits(folder, renderer, n, first, latent, target, cutoff):
     found = 0
     best = {}
     for label, decoder in renderer.decoders:
@@ -104,28 +108,33 @@ def save_hits(folder, renderer, n, first, latent, quota, cutoff):
             score = float(scores[i])
             if i not in best or score > best[i][0]:
                 best[i] = (score, center, raw_peak, label, pcm[i].cpu().numpy())
-    for i, (score, center, peak, label, wave) in sorted(best.items()):
-        seed = first + i
-        stem = f"p{n:02}_s{seed}"
-        path = folder / (stem + ".pt")
-        if path.exists():
-            continue
-        case = dict(prompt=n, text=renderer.texts[n-1], seed=seed, center=center, score=score,
-                    raw_peak=peak, decoder=label, latent=latent[i:i+1].cpu().contiguous().clone())
-        sf.write(folder / (stem + ".flac"), wave, 48000, subtype="PCM_16")
-        torch.save(case, path.with_suffix(".tmp"))
-        path.with_suffix(".tmp").replace(path)
-        found += 1
-        if found == quota:
-            break
+    if best:
+        # A committed .pt is the source of truth, including files from the old miner.
+        with (folder.parent / "target.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            total = committed_count(folder.parent)
+            for i, (score, center, peak, label, wave) in sorted(best.items()):
+                if total + found >= target:
+                    break
+                seed = first + i
+                stem = f"p{n:02}_s{seed}"
+                path = folder / (stem + ".pt")
+                if path.exists():
+                    continue
+                case = dict(prompt=n, text=renderer.texts[n-1], seed=seed, center=center, score=score,
+                            raw_peak=peak, decoder=label, latent=latent[i:i+1].cpu().contiguous().clone())
+                sf.write(folder / (stem + ".flac"), wave, 48000, subtype="PCM_16")
+                torch.save(case, path.with_suffix(".tmp"))
+                path.with_suffix(".tmp").replace(path)
+                found += 1
     return found
 
 
 def mine(args):
     rank = int(os.environ.get("LOCAL_RANK", 0))
     world = int(os.environ.get("WORLD_SIZE", 1))
-    if args.target < world or world != int(os.environ.get("LOCAL_WORLD_SIZE", world)):
-        raise ValueError("Use one host and target >= number of GPUs")
+    if world != int(os.environ.get("LOCAL_WORLD_SIZE", world)):
+        raise ValueError("Use one host")
     folder = args.out / f"rank_{rank:02}"
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "lock").open("a") as lock:
@@ -139,9 +148,10 @@ def mine(args):
         if settings.exists() and json.loads(settings.read_text()) != ident:
             raise ValueError(f"Different run settings in {folder}; use a fresh --out")
         atomic_json(settings, ident)
-        quota = args.target // world + (rank < args.target % world)
         count = sum(1 for _ in folder.glob("p*.pt"))
-        if count >= quota:
+        total = committed_count(args.out)
+        print(f"GPU {rank}: global {total}/{args.target}, local {count}", flush=True)
+        if total >= args.target:
             return
         torch.cuda.set_device(rank)
         torch.set_float32_matmul_precision("high")
@@ -150,7 +160,7 @@ def mine(args):
         block = json.loads(progress.read_text())["next"] if progress.exists() else 0
         # Bias prompt selection, never the seed or the Gaussian draw.
         frequent = [n for n in (8, 22, 20, 9, 5) if n <= len(renderer.texts)]
-        while count < quota:
+        while total < args.target:
             job = block * world + rank
             cycle, position = divmod(job, 3)
             if position and frequent:
@@ -160,15 +170,19 @@ def mine(args):
             first = args.start_seed + job * args.batch
             z = renderer.generate(n, first, args.batch)
             for i in range(0, len(z), args.decode_bs):
-                count += save_hits(folder, renderer, n, first+i, z[i:i+args.decode_bs],
-                                   quota-count, args.min_score)
-                if count >= quota:
+                added = save_hits(folder, renderer, n, first+i, z[i:i+args.decode_bs],
+                                  args.target, args.min_score)
+                count += added
+                if added:
+                    total = committed_count(args.out)
+                if total >= args.target:
                     break
             block += 1
-            if block % 16 == 0 or count >= quota:
+            if block % 16 == 0 or total >= args.target:
+                total = committed_count(args.out)
                 atomic_json(progress, {"next": block, "confirmed": count})
-            if block % 128 == 0 or count >= quota:
-                print(f"GPU {rank}: {count}/{quota} confirmed, {block*args.batch} generated", flush=True)
+            if block % 128 == 0 or total >= args.target:
+                print(f"GPU {rank}: global {total}/{args.target}, local {count}, {block*args.batch} generated", flush=True)
 
 
 def merge(args):
@@ -204,6 +218,7 @@ def merge(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--resume", action="store_true", help="Reuse saved mining inputs and parameters from --out")
     p.add_argument("--merge", action="store_true")
     p.add_argument("--target", type=int, default=500)
     p.add_argument("--start_seed", type=int, default=1000000)
@@ -219,6 +234,21 @@ if __name__ == "__main__":
     p.add_argument("--ae", type=Path)
     p.add_argument("--second_decoder", type=Path)
     args = p.parse_args()
+    if args.resume:
+        files = sorted(args.out.glob("rank_*/settings.json"))
+        if not files:
+            p.error("--resume requires existing rank settings under --out")
+        saved = json.loads(files[0].read_text())
+        if any(json.loads(path.read_text()) != saved for path in files[1:]):
+            p.error("Incompatible saved rank settings")
+        if int(os.environ.get("WORLD_SIZE", 1)) != saved["world"]:
+            p.error(f"Resume with {saved['world']} workers")
+        for key in ("ckpt", "ae", "dp", "stats", "config", "ref"):
+            setattr(args, key, Path(saved[key][0]))
+        args.second_decoder = Path(saved["second"][0]) if saved["second"] else None
+        args.start_seed = saved["start"]
+        for key in ("batch", "decode_bs", "target", "min_score"):
+            setattr(args, key, saved[key])
     if args.merge:
         merge(args)
     else:
