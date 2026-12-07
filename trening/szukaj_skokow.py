@@ -184,6 +184,8 @@ def mine(args):
                      ae=input_identity(args.ae), second=input_identity(args.second_decoder) if args.second_decoder else None,
                      config=input_identity(args.config), stats=input_identity(args.stats),
                      dp=input_identity(args.dp), ref=input_identity(args.ref))
+        if args.samples_per_prompt:
+            ident["samples_per_prompt"] = args.samples_per_prompt
         if args.prompt_csv:
             ident["prompt_csv"] = input_identity(args.prompt_csv)
         if args.random_seeds:
@@ -212,7 +214,14 @@ def mine(args):
             job = block * world + rank
             cycle, position = divmod(job, 3)
             if args.prompt_csv:
-                n = order[job % len(order)]
+                if args.samples_per_prompt:
+                    index = job // (args.samples_per_prompt // args.batch)
+                    if index >= len(order):
+                        atomic_json(progress, {"next": block, "confirmed": count, "exhausted": True})
+                        break
+                    n = order[index]
+                else:
+                    n = order[job % len(order)]
             elif position and frequent:
                 n = frequent[(2 * cycle + position - 1) % len(frequent)]
             else:
@@ -253,13 +262,16 @@ def merge(args):
             seen.add(case["seed"])
             case["audio"] = str(path.with_suffix(".flac").relative_to(args.out))
             train.append(case)
-    if len(train) != expected:
+    exhausted = settings[0].get("samples_per_prompt") and all(
+        (folder / "progress.json").exists() and json.loads((folder / "progress.json").read_text()).get("exhausted")
+        for folder in folders)
+    if len(train) != expected and not exhausted:
         raise ValueError(f"Found {len(train)} events; expected {expected}")
     path = args.out/"burst_latents.pt"
     torch.save({"train": train, "val": val}, path.with_suffix(".tmp"))
     path.with_suffix(".tmp").replace(path)
     with (args.out/"events.csv").open("w") as f:
-        writer = csv.DictWriter(f, fieldnames=[k for k in train[0] if k != "latent"], extrasaction="ignore")
+        writer = csv.DictWriter(f, fieldnames=["prompt", "text", "seed", "center", "score", "raw_peak", "decoder", "audio"], extrasaction="ignore")
         writer.writeheader()
         writer.writerows(train)
     print(f"{path}: {len(train)} independent events, {len(val)} held-out cases")
@@ -276,6 +288,7 @@ if __name__ == "__main__":
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--decode_bs", type=int, default=4)
     p.add_argument("--min_score", type=float, default=.1)
+    p.add_argument("--samples_per_prompt", type=int, help="Draw this many seeds per CSV prompt in one pass, stopping early at the shared target")
     p.add_argument("--prompt_csv", type=Path, help="Mine distinct texts from the training CSV instead of eval phrases")
     p.add_argument("--config", type=Path, default="config/polski_100m_kontynuacja.json")
     p.add_argument("--dp", type=Path, default="../modele/dp_v3/duration_predictor_wsm.pt")
@@ -297,6 +310,7 @@ if __name__ == "__main__":
             p.error(f"Resume with {saved['world']} workers")
         for key in ("ckpt", "ae", "dp", "stats", "config", "ref"):
             setattr(args, key, Path(saved[key][0]))
+        args.samples_per_prompt = saved.get("samples_per_prompt")
         args.prompt_csv = Path(saved["prompt_csv"][0]) if "prompt_csv" in saved else None
         args.second_decoder = Path(saved["second"][0]) if saved["second"] else None
         args.random_seeds = saved.get("random_seeds", False)
@@ -308,5 +322,7 @@ if __name__ == "__main__":
     else:
         if not args.ckpt or not args.ae or min(args.batch,args.decode_bs,args.target)<=0 or not 0<args.min_score<=1 or args.start_seed<0:
             p.error("Supply --ckpt, --ae and positive sizes; --min_score must be in (0,1]")
+        if args.samples_per_prompt is not None and (not args.prompt_csv or args.samples_per_prompt <= 0 or args.samples_per_prompt % args.batch):
+            p.error("--samples_per_prompt requires --prompt_csv and a positive multiple of --batch")
         with torch.inference_mode():
             mine(args)
