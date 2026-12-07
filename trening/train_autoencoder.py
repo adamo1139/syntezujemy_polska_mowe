@@ -790,6 +790,8 @@ def main():
     parser.add_argument('--slm_partia', type=int, default=16, help='Ile klipów porcji idzie przez WavLM (pamięć)')
     parser.add_argument('--latent_cycle_w', type=float, default=0.0, help='Weight of decoder-to-frozen-encoder latent L1 reconstruction')
     parser.add_argument('--burst_refresh_every', type=int, default=0, help='Rescore the training bank and prioritize active triggers every N steps')
+    parser.add_argument('--burst_max_priority', type=float, help='Maximum replay probability of a case as a multiple of uniform sampling')
+    parser.add_argument('--extra_save_steps', nargs='+', type=int, default=[], help='Additional numbered checkpoints at these steps')
     parser.add_argument('--burst_latents', help='T2L burst replay bank with disjoint train and val cases')
     parser.add_argument('--noise_burst_w', type=float, default=0.0,
                         help='Weight of the target-relative peak 16–24 kHz excess per clip (48 kHz)')
@@ -852,6 +854,8 @@ def main():
         parser.error("--latent_cycle_w must be finite and nonnegative; enabling it requires --decoder_only")
     schedule = []
     refresh_step = None
+    if args.burst_max_priority is not None and (not math.isfinite(args.burst_max_priority) or args.burst_max_priority < 1 or not args.burst_refresh_every):
+        parser.error("--burst_max_priority requires a finite factor >= 1 and --burst_refresh_every")
     if args.burst_refresh_every < 0 or (args.burst_refresh_every and not args.burst_latents):
         parser.error("--burst_refresh_every requires a replay bank and a nonnegative interval")
     replay = None
@@ -1199,7 +1203,7 @@ def main():
                 if args.burst_refresh_every:
                     if refresh_step is None or step - refresh_step >= args.burst_refresh_every:
                         schedule, active = replay_schedule(_mod(decoder), replay["train"], device,
-                                                           args.burst_refresh_every, args.seed + step)
+                                                           args.burst_refresh_every, args.seed + step, args.burst_max_priority)
                         refresh_step = step
                         if args.local_rank == 0:
                             log_scalar("Replay/active_cases", active, step)
@@ -1240,7 +1244,7 @@ def main():
                 # Pasek pokazuje średnią z ostatnich 2 epok. Oryginał pokazywał średnią od startu przebiegu, która spada
                 # jeszcze długo po tym, jak bieżąca strata przestała się zmieniać.
                 pbar.set_postfix({"Step": step, "G": f"{g_meter.recent:.4f}", "D": f"{d_meter.recent:.4f}", "Mel": f"{mel_meter.recent:.4f}", "LR": f"{lr_sched.get_last_lr()[0]:.2e}"})
-                if step % train_cfg['save_interval'] == 0:
+                if step % train_cfg['save_interval'] == 0 or step in args.extra_save_steps:
                     save(step); last_saved = step
                 # próbka odsłuchowa niezależnie od zapisu punktu kontrolnego (--eval_every; domyślnie razem z zapisem)
                 if step % (args.eval_every or train_cfg['save_interval']) == 0:

@@ -45,7 +45,7 @@ def evaluate_latent_bursts(decoder, cases, device):
 
 
 @torch.no_grad()
-def replay_schedule(decoder, cases, device, interval, seed):
+def replay_schedule(decoder, cases, device, interval, seed, max_priority=None):
     """Shard scoring across ranks; sample a mixture of uniform and active cases."""
     import torch.distributed as dist
 
@@ -66,8 +66,13 @@ def replay_schedule(decoder, cases, device, interval, seed):
         raise FloatingPointError("Nonfinite latent replay scores")
     active = scores > 0
     weights = torch.full_like(scores, 1 / len(cases))
-    if active.any():
-        weights += active.float() / active.sum()
+    count = int(active.sum())
+    if 0 < count < len(cases):
+        # A fraction of draws targets active cases; the rest samples the whole bank.
+        fraction = 0.5
+        if max_priority is not None:
+            fraction = min(fraction, (max_priority - 1) * count / (len(cases) - count))
+        weights = (1 - fraction) * weights + fraction * active.float() / count
     generator = torch.Generator().manual_seed(seed)
     indices = torch.multinomial(weights, interval * world, replacement=True, generator=generator)
-    return indices.view(interval, world)[:, rank].tolist(), int(active.sum())
+    return indices.view(interval, world)[:, rank].tolist(), count
