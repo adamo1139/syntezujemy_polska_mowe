@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
+from training.noise_burst import noise_burst_loss
 import torch.distributed as dist
 
 from dataset import TTSDataset, collate_fn, collate_fn_edge, collate_opus, decoder_input
@@ -156,6 +157,7 @@ class ExtraTerms:
     modulacja_w: float = 0.0     # strata modulacji obwiedni szumu 4–16 kHz w rytmie klatek (sr/HOP i wielokrotności)
     floor_w: float = 0.0
     floor_db: float = -60.0
+    burst_w: float = 0.0
 
 def tail_consistency_loss(encoder, mel_transform, audio, z, lengths, tail_norm):
     """Relative L2 between each clip's last compressed latent frame and the same frame encoded with two extra
@@ -275,6 +277,7 @@ def silence_floor_loss(y_hat, audio, floor_db, mask=None, frame=1024):
 def extra_losses(terms, encoder, mel_transform, audio, y_hat, z, lengths, mask):
     """{name: (weight, loss)} for the enabled ExtraTerms."""
     out = {}
+    if terms.burst_w > 0: out["noise_burst"] = (terms.burst_w, noise_burst_loss(y_hat, audio))
     if terms.tail_w > 0: out["tail"] = (terms.tail_w, tail_consistency_loss(encoder, mel_transform, audio, z, lengths, terms.tail_norm))
     if terms.hiband_w > 0: out["hiband"] = (terms.hiband_w, hiband_loss(y_hat, audio, min_bin=terms.hiband_bin, floor=terms.hiband_floor))
     if terms.linie_w > 0: out["linie"] = (terms.linie_w, linie_loss(y_hat, audio))
@@ -760,6 +763,8 @@ def main():
     parser.add_argument('--slm_fm_w', type=float, default=0.0,
                         help='Waga dopasowania cech WavLM (średnie L1 po warstwach, wyjście vs cel); 0 = wyłączone')
     parser.add_argument('--slm_partia', type=int, default=16, help='Ile klipów porcji idzie przez WavLM (pamięć)')
+    parser.add_argument('--noise_burst_w', type=float, default=0.0,
+                        help='Weight of the target-relative peak 16–24 kHz excess per clip (48 kHz)')
     parser.add_argument('--modulacja_w', type=float, default=0.0,
                         help='Waga straty modulacji obwiedni szumu 4–16 kHz w rytmie klatek głowicy (93,75 Hz i wielokrotności; '
                              'tylko nadmiar ponad oryginał) — „schodki szumu”')
@@ -811,6 +816,10 @@ def main():
     with open(args.arch_config, "r") as f: arch_cfg = json.load(f)
     ae_cfg = arch_cfg['ae']
     data_cfg, train_cfg = ae_cfg['data'], ae_cfg['train']
+    if not math.isfinite(args.noise_burst_w) or args.noise_burst_w < 0:
+        parser.error("--noise_burst_w must be finite and nonnegative")
+    if args.noise_burst_w and data_cfg['sample_rate'] != 48000:
+        parser.error("--noise_burst_w requires 48 kHz")
     if args.save_every: train_cfg['save_interval'] = args.save_every
     # two-stage recipe switches (config/tts_st3.json); a missing key keeps the default recipe
     recon = "logmel_fullband" if args.recon_logmel_fullband else train_cfg.get('recon', 'linmel_12k')
@@ -1039,7 +1048,7 @@ def main():
                     f"{sum(c.shape[-1] for c in heldout['clips']) / data_cfg['sample_rate'] / 60:.1f} min")
     terms = ExtraTerms(tail_w=args.tail_consistency, hiband_w=args.hiband_w, floor_w=args.floor_w, floor_db=args.floor_db,
                        hiband_bin=round(args.hiband_hz * 2048 / data_cfg['sample_rate']) if args.hiband_hz else 558,
-                       hiband_floor=args.hiband_floor, linie_w=args.linie_w, modulacja_w=args.modulacja_w)
+                       hiband_floor=args.hiband_floor, linie_w=args.linie_w, modulacja_w=args.modulacja_w, burst_w=args.noise_burst_w)
     if args.local_rank == 0 and args.hiband_w > 0:
         logger.info(f"Strata pasma wysokiego: waga {args.hiband_w}, od {terms.hiband_bin * data_cfg['sample_rate'] / 2048:.0f} Hz, "
                     f"podłoga {args.hiband_floor:g}")
