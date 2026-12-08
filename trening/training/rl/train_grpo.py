@@ -452,7 +452,7 @@ def train_grpo(cfg, asr=None):
 
     def save_state(it):
         state_path = os.path.join(cfg.out, "train_state.pt")
-        torch.save(dict(vf=vf.state_dict(), ema=ema, opt=opt.state_dict(), sched=sched.state_dict(), lr_schedule=cfg.lr_schedule, iter=it),
+        torch.save(dict(vf=vf.state_dict(), ema=ema, opt=opt.state_dict(), sched=sched.state_dict(), lr_schedule=cfg.lr_schedule, iter=it, config=vars(cfg)),
                    state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
         print(f"[grpo] saved {state_path} (iteration {it})")
