@@ -1,5 +1,7 @@
 import argparse
 import os
+import glob
+from pathlib import Path
 
 import torch.distributed as dist
 
@@ -9,14 +11,17 @@ from training.rl.train_grpo import train_grpo
 
 
 def main():
-    p = argparse.ArgumentParser(description="FlowTTS-GRPO post-training of the T2L vector field (arXiv 2606.23190)")
-    p.add_argument("--ckpt", required=True, help="T2L checkpoint to start from; also the KL reference (same on --resume)")
-    p.add_argument("--config", required=True, help="tts.json the checkpoint was trained with")
-    p.add_argument("--data", required=True, help="training metadata CSV: prompt texts and reference clips")
-    p.add_argument("--ae_checkpoint", required=True)
-    p.add_argument("--stats_path", required=True, help="latent stats the checkpoint was trained with")
-    p.add_argument("--dp_ckpt", required=True, help="duration predictor checkpoint")
-    p.add_argument("--out", required=True, help="directory for ckpt_step_*.pt, train_state.pt and grpo_log.jsonl")
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selector.add_argument("--resume_run", help="Run directory or quoted glob; inherit saved settings and resume its rolling state")
+    selected, remaining = selector.parse_known_args()
+    p = argparse.ArgumentParser(parents=[selector], description="FlowTTS-GRPO post-training of the T2L vector field (arXiv 2606.23190)")
+    p.add_argument("--ckpt", help="T2L checkpoint to start from; also the KL reference (same on --resume)")
+    p.add_argument("--config", help="tts.json the checkpoint was trained with")
+    p.add_argument("--data", help="training metadata CSV: prompt texts and reference clips")
+    p.add_argument("--ae_checkpoint")
+    p.add_argument("--stats_path", help="latent stats the checkpoint was trained with")
+    p.add_argument("--dp_ckpt", help="duration predictor checkpoint")
+    p.add_argument("--out", help="directory for ckpt_step_*.pt, train_state.pt and grpo_log.jsonl")
     p.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     p.add_argument("--score_device", default=None, help="device of the reward models (default: --device)")
     p.add_argument("--resume", default=None, help="train_state.pt of an earlier run (pass that run's original --ckpt)")
@@ -82,7 +87,41 @@ def main():
     p.add_argument("--dp_ref_max_frames", type=int, default=None, help="duration predictor's crop (default: --ref_max_frames)")
     p.add_argument("--save_every", type=int, default=250, help="iterations between retained inference checkpoints")
     p.add_argument("--save_state_every", type=int, help="iterations between rolling resume saves (defaults to --save_every)")
-    args = p.parse_args()
+    if selected.resume_run:
+        folders = [Path(name) for name in sorted(glob.glob(selected.resume_run))
+                   if (Path(name) / "train_state.pt").is_file()]
+        if len(folders) != 1:
+            p.error(f"--resume_run matched {len(folders)} runs with train_state.pt: {folders}")
+        folder = folders[0]
+        state_path = folder / "train_state.pt"
+        state = torch.load(state_path, map_location="cpu", weights_only=True, mmap=True)
+        iteration = state["iter"]
+        config = state.get("config")
+        del state
+        if config is None:
+            # Older rolling states omit CLI settings. The retained inference checkpoint
+            # from the same iteration stores them, including the original KL reference.
+            checkpoints = sorted(folder.glob("ckpt_step_*.pt"),
+                                 key=lambda path: int(path.stem.split("_")[-1]), reverse=True)
+            for path in checkpoints:
+                metadata = torch.load(path, map_location="cpu", weights_only=True, mmap=True).get("grpo", {})
+                if metadata.get("iter") == iteration:
+                    config = metadata.get("config")
+                    break
+        if not config:
+            p.error(f"No saved CLI settings for iteration {iteration} in {folder}; use explicit --resume")
+        p.set_defaults(**{**config, "out": str(folder), "resume": str(state_path), "resume_iter": iteration})
+    args = p.parse_args(remaining)
+    for name in ("ckpt", "config", "data", "ae_checkpoint", "stats_path", "dp_ckpt", "out"):
+        if not getattr(args, name):
+            p.error(f"missing --{name}")
+    if selected.resume_run:
+        if args.resume_iter != iteration or args.iters <= iteration:
+            p.error(f"Saved iteration is {iteration}; check --resume_iter and --iters")
+        if args.w_proxymos and not os.environ.get("PROXYMOS_PYTHON"):
+            os.environ["PROXYMOS_PYTHON"] = str(Path(".venv-proxymos/bin/python").absolute())
+        if int(os.environ.get("RANK", 0)) == 0:
+            print(f"[grpo] {folder}: iterations {iteration + 1}–{args.iters}, burst penalty {args.w_noise_burst}", flush=True)
     if args.w_wer < 0 or (args.w_wer and args.asr_metric != "cer"):
         p.error("--w_wer must be nonnegative and requires --asr_metric cer when enabled")
     if not args.w_noise_burst >= 0:
